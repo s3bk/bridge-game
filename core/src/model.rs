@@ -76,6 +76,21 @@ pub struct Break {
     pub pieces: Vec<usize>,
 }
 
+/// One independent piece of the model: the nodes of a connected component and
+/// the members inside it.
+///
+/// No member crosses between blocks, so the tangent stiffness is block
+/// diagonal in this ordering and each block can be assembled and solved on its
+/// own. That is what keeps the cost down once a bridge has broken into pieces:
+/// dozens of tiny blocks instead of one dense system over every node.
+#[derive(Clone, Debug)]
+pub struct Block {
+    /// Node indices, ascending.
+    pub nodes: Vec<usize>,
+    /// Member indices inside this block.
+    pub edges: Vec<usize>,
+}
+
 /// Every pair of members meeting at a node, with the edge indices.
 fn angles_from_edges(n_nodes: usize, edges: &[EdgeData]) -> Vec<AngleData> {
     let mut out = Vec::new();
@@ -440,6 +455,180 @@ impl Model {
         let gravity: f64 = m.iter().sum::<f64>() * self.gravity.norm();
         let loads: f64 = self.external.iter().map(|f| f.norm()).sum();
         gravity + loads
+    }
+
+    /// Connected components of the member graph, as node lists. Two nodes are
+    /// in the same component when a chain of members joins them. Components
+    /// are independent: no member crosses between them, so the tangent
+    /// stiffness is block diagonal in this ordering, and a broken bridge is
+    /// dozens of small blocks rather than one big one.
+    pub fn components(&self) -> Vec<Vec<usize>> {
+        let n = self.nodes.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        for e in &self.edges {
+            let (ra, rb) = (find(&mut parent, e.a), find(&mut parent, e.b));
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut index: Vec<Option<usize>> = vec![None; n];
+        for i in 0..n {
+            let r = find(&mut parent, i);
+            match index[r] {
+                Some(g) => groups[g].push(i),
+                None => {
+                    index[r] = Some(groups.len());
+                    groups.push(vec![i]);
+                }
+            }
+        }
+        groups
+    }
+
+    /// The model as independent blocks: one per connected component, with the
+    /// members that belong to it. No member crosses between blocks, so the
+    /// tangent stiffness is block diagonal in this ordering.
+    pub fn blocks(&self) -> Vec<Block> {
+        let n = self.nodes.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        for e in &self.edges {
+            let (ra, rb) = (find(&mut parent, e.a), find(&mut parent, e.b));
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut index: Vec<Option<usize>> = vec![None; n];
+        for i in 0..n {
+            let r = find(&mut parent, i);
+            match index[r] {
+                Some(g) => groups[g].push(i),
+                None => {
+                    index[r] = Some(groups.len());
+                    groups.push(vec![i]);
+                }
+            }
+        }
+        let mut block_of = vec![0usize; n];
+        for (bi, g) in groups.iter().enumerate() {
+            for &nd in g {
+                block_of[nd] = bi;
+            }
+        }
+        let mut blocks: Vec<Block> = groups
+            .into_iter()
+            .map(|nodes| Block {
+                nodes,
+                edges: Vec::new(),
+            })
+            .collect();
+        for (ei, e) in self.edges.iter().enumerate() {
+            blocks[block_of[e.a]].edges.push(ei);
+        }
+        blocks
+    }
+
+    /// Internal force and tangent of one block, in the block's own DOF
+    /// numbering (`3 * local node index + component`).
+    ///
+    /// This is the same assembly as `assemble`, restricted to one component,
+    /// so a broken bridge costs the sum of its pieces squared instead of the
+    /// whole node count squared.
+    pub fn assemble_block(
+        &self,
+        x: &DVector<f64>,
+        block: &Block,
+        mass: &DVector<f64>,
+    ) -> (DVector<f64>, DMatrix<f64>) {
+        let m = 3 * block.nodes.len();
+        let mut f = DVector::zeros(m);
+        let mut k = DMatrix::zeros(m, m);
+        let local = |nd: usize| -> usize {
+            block
+                .nodes
+                .binary_search(&nd)
+                .expect("block must contain its own nodes")
+        };
+
+        for &ei in &block.edges {
+            let e = &self.edges[ei];
+            let (la, lb) = (local(e.a), local(e.b));
+            let pa = Vector3::new(x[dof(e.a, 0)], x[dof(e.a, 1)], x[dof(e.a, 2)]);
+            let pb = Vector3::new(x[dof(e.b, 0)], x[dof(e.b, 1)], x[dof(e.b, 2)]);
+            let Some(ev) = fem::bar(&pa, &pb, e.l0, e.ea) else {
+                continue;
+            };
+            for c in 0..3 {
+                f[3 * la + c] += ev.fa[c];
+                f[3 * lb + c] += ev.fb[c];
+            }
+            for i in 0..3 {
+                for j in 0..3 {
+                    k[(3 * la + i, 3 * la + j)] += ev.kaa[(i, j)];
+                    k[(3 * la + i, 3 * lb + j)] += ev.kab[(i, j)];
+                    k[(3 * lb + i, 3 * la + j)] += ev.kab[(j, i)];
+                    k[(3 * lb + i, 3 * lb + j)] += ev.kaa[(i, j)];
+                }
+            }
+        }
+
+        if self.angle_spring {
+            for ang in &self.angles {
+                if block.nodes.binary_search(&ang.node).is_err() {
+                    continue;
+                }
+                let pn = Vector3::new(
+                    x[dof(ang.node, 0)],
+                    x[dof(ang.node, 1)],
+                    x[dof(ang.node, 2)],
+                );
+                let pa = Vector3::new(x[dof(ang.a, 0)], x[dof(ang.a, 1)], x[dof(ang.a, 2)]);
+                let pb = Vector3::new(x[dof(ang.b, 0)], x[dof(ang.b, 1)], x[dof(ang.b, 2)]);
+                let Some(ev) =
+                    fem::angle_penalty(&pn, &pa, &pb, self.min_angle, self.angle_stiffness)
+                else {
+                    continue;
+                };
+                let idx = [local(ang.node), local(ang.a), local(ang.b)];
+                for i in 0..3 {
+                    for c in 0..3 {
+                        f[3 * idx[i] + c] += ev.f[i][c];
+                    }
+                }
+                for i in 0..3 {
+                    for j in 0..3 {
+                        for a in 0..3 {
+                            for b in 0..3 {
+                                k[(3 * idx[i] + a, 3 * idx[j] + b)] += ev.k[i][j][(a, b)];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (li, &nd) in block.nodes.iter().enumerate() {
+            for c in 0..3 {
+                f[3 * li + c] -= mass[dof(nd, c)] * self.gravity[c] + self.external[nd][c];
+            }
+        }
+
+        (f, k)
     }
 
     /// Free (non-fixed) DOF indices.

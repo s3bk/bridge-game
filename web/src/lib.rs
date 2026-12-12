@@ -236,7 +236,9 @@ mod tests {
     fn arrays_stay_consistent_after_a_break() {
         let mut g = Game::new();
         // Far past anything the bridge carries: members fold and joints fail.
-        g.set_load_kn(4000.0);
+        // With the cross-frame diagonals in, the truss is stiff enough that
+        // 4000 kN/node no longer tears it, so this goes well past that.
+        g.set_load_kn(40000.0);
         for _ in 0..400 {
             g.step(5);
             if g.broken_count() > 0 {

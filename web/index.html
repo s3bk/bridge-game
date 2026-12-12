@@ -43,7 +43,7 @@
   <div class="row"><span>energy gain</span><span id="s-energy">-</span></div>
   <div class="row"><span>min angle</span><span id="s-angle">30&deg;</span></div>
 
-  <input id="load" type="range" min="0" max="2000" step="5" value="5">
+  <input id="load" type="range" min="0" max="20000" step="5" value="5">
   <div class="row"><span>deck load</span><span id="s-load">5 kN / node</span></div>
 
   <div id="buttons">
@@ -81,6 +81,33 @@ const lineFS = `#version 300 es
 precision highp float;
 in vec3 v_col; out vec4 o;
 void main() { o = vec4(v_col, 1.0); }`;
+
+// Members are drawn as screen-space quads, not GL_LINES: WebGL2 caps line
+// width at 1 px on most drivers, and 1 px members vanish under the grid.
+// Each vertex carries the far end of its member and which side of the line it
+// is on; the shader expands it perpendicular to the member in pixels.
+const thickVS = `#version 300 es
+in vec3 a_pos; in vec3 a_other; in vec3 a_col; in float a_side;
+uniform mat4 u_vp; uniform vec2 u_res; uniform float u_width;
+out vec3 v_col;
+void main() {
+  vec4 c0 = u_vp * vec4(a_pos, 1.0);
+  vec4 c1 = u_vp * vec4(a_other, 1.0);
+  vec2 s0 = c0.xy / max(abs(c0.w), 1e-6) * u_res;
+  vec2 s1 = c1.xy / max(abs(c1.w), 1e-6) * u_res;
+  vec2 d = s1 - s0;
+  float len = length(d);
+  vec2 dir = len > 1e-6 ? d / len : vec2(1.0, 0.0);
+  vec2 nrm = vec2(-dir.y, dir.x);
+  vec2 off = nrm * a_side * u_width * 0.5;
+  c0.xy += off * 2.0 / u_res * c0.w;
+  v_col = a_col;
+  gl_Position = c0;
+}`;
+const thickFS = `#version 300 es
+precision highp float;
+in vec3 v_col; out vec4 o;
+void main() { o = vec4(v_col, 1.0); }`;
 const pointVS = `#version 300 es
 in vec3 a_pos; in vec3 a_col; in float a_size;
 uniform mat4 u_vp;
@@ -112,11 +139,21 @@ function program(vs, fs) {
 }
 
 const lineProg = program(lineVS, lineFS);
+const thickProg = program(thickVS, thickFS);
 const pointProg = program(pointVS, pointFS);
 const lineLoc = {
   pos: gl.getAttribLocation(lineProg, 'a_pos'),
   col: gl.getAttribLocation(lineProg, 'a_col'),
   vp: gl.getUniformLocation(lineProg, 'u_vp'),
+};
+const thickLoc = {
+  pos: gl.getAttribLocation(thickProg, 'a_pos'),
+  other: gl.getAttribLocation(thickProg, 'a_other'),
+  col: gl.getAttribLocation(thickProg, 'a_col'),
+  side: gl.getAttribLocation(thickProg, 'a_side'),
+  vp: gl.getUniformLocation(thickProg, 'u_vp'),
+  res: gl.getUniformLocation(thickProg, 'u_res'),
+  width: gl.getUniformLocation(thickProg, 'u_width'),
 };
 const pointLoc = {
   pos: gl.getAttribLocation(pointProg, 'a_pos'),
@@ -203,7 +240,7 @@ function buildGrid() {
   for (let i = -n; i <= n; i++) {
     const t = i * step;
     const major = i % 6 === 0;
-    const c = major ? [0.16, 0.20, 0.26] : [0.10, 0.13, 0.17];
+    const c = major ? [0.11, 0.14, 0.19] : [0.07, 0.09, 0.12];
     v.push(-n * step, 0, t, ...c, n * step, 0, t, ...c);
     v.push(t, 0, -n * step, ...c, t, 0, n * step, ...c);
   }
@@ -254,26 +291,44 @@ function draw() {
   const fixed = game.fixed_flags();
   const maxAbs = forces.reduce((m, f) => Math.max(m, Math.abs(f)), 1);
 
-  // members
-  const lv = new Float32Array(edges.length * 6);
+  // members: two triangles per member, expanded to `width` pixels in the
+  // vertex shader, so they stay visible against the grid.
+  const width = 3.0 * dpr;
+  const lv = new Float32Array((edges.length / 2) * 6 * 10);
+  let o = 0;
   for (let i = 0; i < edges.length / 2; i++) {
     const a = edges[2 * i], b = edges[2 * i + 1];
     const c = forceColor(forces[i], maxAbs);
-    const o = i * 12;
-    lv[o] = pos[3 * a]; lv[o + 1] = pos[3 * a + 1]; lv[o + 2] = pos[3 * a + 2];
-    lv[o + 3] = c[0]; lv[o + 4] = c[1]; lv[o + 5] = c[2];
-    lv[o + 6] = pos[3 * b]; lv[o + 7] = pos[3 * b + 1]; lv[o + 8] = pos[3 * b + 2];
-    lv[o + 9] = c[0]; lv[o + 10] = c[1]; lv[o + 11] = c[2];
+    const pa = [pos[3 * a], pos[3 * a + 1], pos[3 * a + 2]];
+    const pb = [pos[3 * b], pos[3 * b + 1], pos[3 * b + 2]];
+    // corner: (end, other end, side)
+    const corners = [
+      [pa, pb, -1], [pa, pb, 1], [pb, pa, 1],
+      [pa, pb, -1], [pb, pa, 1], [pb, pa, -1],
+    ];
+    for (const [p, q, side] of corners) {
+      lv[o++] = p[0]; lv[o++] = p[1]; lv[o++] = p[2];
+      lv[o++] = q[0]; lv[o++] = q[1]; lv[o++] = q[2];
+      lv[o++] = c[0]; lv[o++] = c[1]; lv[o++] = c[2];
+      lv[o++] = side;
+    }
   }
-  gl.useProgram(lineProg);
-  gl.uniformMatrix4fv(lineLoc.vp, false, vp);
+  gl.useProgram(thickProg);
+  gl.uniformMatrix4fv(thickLoc.vp, false, vp);
+  gl.uniform2f(thickLoc.res, w, h);
+  gl.uniform1f(thickLoc.width, width);
   gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
   gl.bufferData(gl.ARRAY_BUFFER, lv, gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(lineLoc.pos);
-  gl.vertexAttribPointer(lineLoc.pos, 3, gl.FLOAT, false, 24, 0);
-  gl.enableVertexAttribArray(lineLoc.col);
-  gl.vertexAttribPointer(lineLoc.col, 3, gl.FLOAT, false, 24, 12);
-  gl.drawArrays(gl.LINES, 0, edges.length);
+  const stride = 40;
+  gl.enableVertexAttribArray(thickLoc.pos);
+  gl.vertexAttribPointer(thickLoc.pos, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(thickLoc.other);
+  gl.vertexAttribPointer(thickLoc.other, 3, gl.FLOAT, false, stride, 12);
+  gl.enableVertexAttribArray(thickLoc.col);
+  gl.vertexAttribPointer(thickLoc.col, 3, gl.FLOAT, false, stride, 24);
+  gl.enableVertexAttribArray(thickLoc.side);
+  gl.vertexAttribPointer(thickLoc.side, 1, gl.FLOAT, false, stride, 36);
+  gl.drawArrays(gl.TRIANGLES, 0, (edges.length / 2) * 6);
 
   // nodes: supports in amber, free joints in pale grey, broken joints in orange
   const brokenPts = game.broken_points();
@@ -334,9 +389,9 @@ function updateHud() {
   el('s-angle').textContent = game.min_angle_deg().toFixed(0) + '\u00b0';
 
   const log = el('log');
-  const entries = JSON.parse(game.broken_json());
-  if (entries.length !== lastLogCount) {
-    lastLogCount = entries.length;
+  if (broken !== lastLogCount) {
+    lastLogCount = broken;
+    const entries = JSON.parse(game.broken_json());
     log.innerHTML = entries
       .slice(-8)
       .reverse()
@@ -345,10 +400,18 @@ function updateHud() {
   }
 }
 
+let stepsPerFrame = 20;
+
 function frame() {
   if (playing && game) {
-    // 20 steps of 1 ms per frame: 20 ms of simulated time, roughly realtime.
-    game.step(20);
+    const t0 = performance.now();
+    game.step(stepsPerFrame);
+    const ms = performance.now() - t0;
+    // Keep the frame budget near 16 ms: a falling bridge costs more per step
+    // than a standing one, and a fixed 20 steps would drop the frame rate
+    // instead of slowing the simulation down.
+    if (ms > 12 && stepsPerFrame > 1) stepsPerFrame = Math.max(1, Math.floor(stepsPerFrame / 2));
+    else if (ms < 4 && stepsPerFrame < 20) stepsPerFrame = Math.min(20, stepsPerFrame + 1);
   }
   draw();
   updateHud();
@@ -358,7 +421,7 @@ function frame() {
 // ---------------------------------------------------------------- controls
 el('load').addEventListener('input', (e) => {
   const kn = parseFloat(e.target.value);
-  el('s-load').textContent = kn.toFixed(0) + ' kN / node';
+  el('s-load').textContent = kn >= 1000 ? (kn / 1000).toFixed(1) + ' MN / node' : kn.toFixed(0) + ' kN / node';
   if (game) game.set_load_kn(kn);
 });
 el('b-play').addEventListener('click', () => {

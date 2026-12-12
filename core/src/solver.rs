@@ -103,7 +103,34 @@ impl Solver {
             self.initialized = false;
         }
         let mass = model.mass();
-        let free = model.free_dofs();
+        // The model as independent blocks, one per connected component. No
+        // member crosses between blocks, so the tangent is block diagonal and
+        // each block solves on its own. That is what keeps the cost down once
+        // a bridge has broken apart: dozens of tiny blocks instead of one
+        // dense system over every node, which is what made the frame rate
+        // collapse after a failure.
+        let blocks = model.blocks();
+        // Per block: the local free DOFs (block numbering) and the global DOFs
+        // they map to. Fixed nodes are left out entirely.
+        let mut block_free: Vec<(Vec<usize>, Vec<usize>)> = Vec::with_capacity(blocks.len());
+        for b in &blocks {
+            let mut local = Vec::new();
+            let mut global = Vec::new();
+            for (li, &nd) in b.nodes.iter().enumerate() {
+                if model.nodes[nd].fixed {
+                    continue;
+                }
+                for c in 0..3 {
+                    local.push(3 * li + c);
+                    global.push(dof(nd, c));
+                }
+            }
+            block_free.push((local, global));
+        }
+        let free: Vec<usize> = block_free
+            .iter()
+            .flat_map(|(_, g)| g.iter().copied())
+            .collect();
         let mut is_free = vec![false; n];
         for &d in &free {
             is_free[d] = true;
@@ -141,10 +168,31 @@ impl Solver {
 
         let mut x = x_n.clone() + v_n.clone() * dt + a_n.clone() * (0.5 * dt * dt);
 
+        // Trust region for one Newton iteration. It must be at least as large
+        // as the motion the step is expected to make, or a piece that is
+        // already falling fast cannot be followed: the clamp then turns every
+        // step into 50 iterations that never converge, which is the other half
+        // of the frame-rate collapse after a break.
+        let expected = (v_n.clone() * dt)
+            .norm()
+            .max((a_n.clone() * (0.5 * dt * dt)).norm());
+        let trust = self.max_step.max(2.0 * expected);
+
         let mut iters = 0;
         let mut converged = false;
         let mut singular = false;
         let mut res_norm = f64::INFINITY;
+        let mut best_res = f64::INFINITY;
+        let mut stalled = 0usize;
+
+        // Free DOFs grouped by connected component. No member crosses between
+        // components, so the tangent is block diagonal and each block solves
+        // on its own. That matters once the bridge breaks apart: dozens of
+        // three-node blocks instead of one dense system over every node, which
+        // is what made the frame rate collapse after a failure.
+        let c_mass = 1.0 / (beta * dt * dt);
+        let c_damp = self.rayleigh_mass * gamma / (beta * dt);
+        let c_damp_k = self.rayleigh_stiffness * gamma / (beta * dt);
 
         for it in 0..self.max_iters {
             iters = it + 1;
@@ -153,62 +201,94 @@ impl Solver {
             let v_new =
                 v_n.clone() + a_n.clone() * ((1.0 - gamma) * dt) + a_new.clone() * (gamma * dt);
 
-            let (r, k) = model.assemble(&x);
+            let mut res_sq = 0.0;
+            let mut dx_all = DVector::zeros(n);
+            let mut failed = false;
 
-            // HHT residual: M a + (1+a) R(x) - a R(x_n) + C v.
-            let mut res = mass.component_mul(&a_new);
-            for i in 0..n {
-                res[i] += (1.0 + alpha) * r[i] - alpha * r_n[i];
-            }
-            if self.rayleigh_mass != 0.0 || self.rayleigh_stiffness != 0.0 {
-                let kv = &k * &v_new;
-                for i in 0..n {
-                    res[i] +=
-                        self.rayleigh_mass * mass[i] * v_new[i] + self.rayleigh_stiffness * kv[i];
+            for (bi, b) in blocks.iter().enumerate() {
+                let (local_free, global) = &block_free[bi];
+                if local_free.is_empty() {
+                    continue;
+                }
+                let (r_b, k_b) = model.assemble_block(&x, b, &mass);
+                let m = local_free.len();
+
+                // Local velocity, for the damping term.
+                let mut v_b = DVector::zeros(r_b.len());
+                for (li, &nd) in b.nodes.iter().enumerate() {
+                    for c in 0..3 {
+                        v_b[3 * li + c] = v_new[dof(nd, c)];
+                    }
+                }
+                let kv = if self.rayleigh_stiffness != 0.0 {
+                    Some(&k_b * &v_b)
+                } else {
+                    None
+                };
+
+                // HHT residual: M a + (1+a) R(x) - a R(x_n) + C v.
+                let mut res = DVector::zeros(m);
+                let mut keff = DMatrix::zeros(m, m);
+                for (i, &li) in local_free.iter().enumerate() {
+                    let gi = global[i];
+                    let mut r = mass[gi] * a_new[gi] + (1.0 + alpha) * r_b[li] - alpha * r_n[gi];
+                    if self.rayleigh_mass != 0.0 {
+                        r += self.rayleigh_mass * mass[gi] * v_new[gi];
+                    }
+                    if let Some(kv) = &kv {
+                        r += self.rayleigh_stiffness * kv[li];
+                    }
+                    res[i] = r;
+                    res_sq += r * r;
+                    for (j, &lj) in local_free.iter().enumerate() {
+                        keff[(i, j)] = (1.0 + alpha) * k_b[(li, lj)];
+                    }
+                    keff[(i, i)] += mass[gi] * c_mass + c_damp * mass[gi];
+                    if c_damp_k != 0.0 {
+                        for (j, &lj) in local_free.iter().enumerate() {
+                            keff[(i, j)] += c_damp_k * k_b[(li, lj)];
+                        }
+                    }
+                }
+
+                let Some(mut sol) = keff.lu().solve(&res) else {
+                    failed = true;
+                    break;
+                };
+                let dn = sol.norm();
+                if dn > trust {
+                    sol *= trust / dn;
+                }
+                for (i, &gi) in global.iter().enumerate() {
+                    dx_all[gi] = -sol[i];
                 }
             }
 
-            let mut res_f = DVector::zeros(free.len());
-            for (i, &d) in free.iter().enumerate() {
-                res_f[i] = res[d];
-            }
-            res_norm = res_f.norm();
+            res_norm = res_sq.sqrt();
             if res_norm <= self.tol * force_scale {
                 converged = true;
                 break;
             }
-
-            let mut keff = k.clone() * (1.0 + alpha);
-            let c = 1.0 / (beta * dt * dt);
-            for i in 0..n {
-                keff[(i, i)] += mass[i] * c;
-            }
-            if self.rayleigh_mass != 0.0 {
-                for i in 0..n {
-                    keff[(i, i)] += self.rayleigh_mass * mass[i] * gamma / (beta * dt);
-                }
-            }
-            if self.rayleigh_stiffness != 0.0 {
-                keff += k.clone() * (self.rayleigh_stiffness * gamma / (beta * dt));
-            }
-
-            let mut kff = DMatrix::zeros(free.len(), free.len());
-            for (i, &di) in free.iter().enumerate() {
-                for (j, &dj) in free.iter().enumerate() {
-                    kff[(i, j)] = keff[(di, dj)];
-                }
-            }
-
-            let Some(mut dx) = kff.lu().solve(&(-res_f)) else {
+            if failed {
                 singular = true;
                 break;
-            };
-            let dn = dx.norm();
-            if dn > self.max_step {
-                dx *= self.max_step / dn;
             }
-            for (i, &d) in free.iter().enumerate() {
-                x[d] += dx[i];
+            // A Newton solve that has stopped making progress is not going to
+            // converge, and 50 more iterations of a dense solve per block is
+            // exactly the cost that made a falling bridge crawl. Give up after
+            // a few iterations that barely improve the residual; the step is
+            // still taken, and the energy ledger keeps it honest.
+            if res_norm < 0.9 * best_res {
+                best_res = res_norm;
+                stalled = 0;
+            } else {
+                stalled += 1;
+                if stalled >= 3 {
+                    break;
+                }
+            }
+            for &d in &free {
+                x[d] += dx_all[d];
             }
         }
 
@@ -577,6 +657,74 @@ mod tests {
         s.run(&mut m, 0.01);
         assert!(m.broken.is_empty(), "a 90 deg joint must hold");
         assert_eq!(m.nodes.len(), 3);
+    }
+
+    #[test]
+    fn block_assembly_matches_the_whole_assembly() {
+        // The per-piece assembly must be the same operator as the global one,
+        // or the block solve is solving a different problem.
+        let sc = scene::demo_bridge();
+        let mut m = Model::from_graph(&sc.graph, 1e7);
+        // Break it up so there is more than one block.
+        m.joint_break = true;
+        let mut s = Solver::new(1e-3, -0.05);
+        s.max_step = 0.02;
+        for &n in &sc.deck_nodes {
+            m.external[n] = Vector3::new(0.0, -2.0e7, 0.0);
+        }
+        s.run(&mut m, 0.2);
+        assert!(m.blocks().len() > 1, "the bridge must have come apart");
+
+        let x = m.positions();
+        let mass = m.mass();
+        let (f_all, k_all) = m.assemble(&x);
+        for b in &m.blocks() {
+            let (f_b, k_b) = m.assemble_block(&x, b, &mass);
+            for (li, &nd) in b.nodes.iter().enumerate() {
+                for c in 0..3 {
+                    let g = dof(nd, c);
+                    assert!(
+                        (f_b[3 * li + c] - f_all[g]).abs() <= 1e-9 * f_all[g].abs().max(1.0),
+                        "force mismatch at node {nd} comp {c}"
+                    );
+                    for (lj, &nd2) in b.nodes.iter().enumerate() {
+                        for c2 in 0..3 {
+                            let g2 = dof(nd2, c2);
+                            assert!(
+                                (k_b[(3 * li + c, 3 * lj + c2)] - k_all[(g, g2)]).abs()
+                                    <= 1e-9 * k_all[(g, g2)].abs().max(1.0),
+                                "stiffness mismatch at ({nd},{c}) ({nd2},{c2})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_falling_piece_keeps_converging() {
+        // After a break the pieces fall fast. The step must still converge
+        // instead of burning every iteration against the displacement clamp,
+        // which is what made the frame rate collapse.
+        let sc = scene::demo_bridge();
+        let mut m = Model::from_graph(&sc.graph, 1e7);
+        for &n in &sc.deck_nodes {
+            m.external[n] = Vector3::new(0.0, -2.0e7, 0.0);
+        }
+        let mut s = Solver::new(1e-3, -0.05);
+        s.max_step = 0.02;
+        s.run(&mut m, 0.3);
+        assert!(!m.broken.is_empty(), "the bridge must have broken");
+        let reports = s.run(&mut m, 0.4);
+        let unconverged = reports.iter().filter(|r| !r.converged).count();
+        assert_eq!(unconverged, 0, "{unconverged} of {} steps failed", reports.len());
+        let iters: usize = reports.iter().map(|r| r.newton_iters).sum();
+        assert!(
+            iters / reports.len() < 12,
+            "{} iterations per step on average",
+            iters / reports.len()
+        );
     }
 
     #[test]

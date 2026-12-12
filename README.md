@@ -22,8 +22,11 @@ browser.
   rotation), lumped mass, residual, tangent, the energy terms, and the joint
   rule.
 - **`solver.rs`** implicit HHT-alpha with a Newton solve per step, plus the
-  energy ledger.
-- **`scene.rs`** a demo two-span Warren truss bridge, 20 nodes, 52 members.
+  energy ledger. Each connected piece of the structure is assembled and solved
+  as its own block, so a bridge that has broken into dozens of pieces costs the
+  sum of the pieces squared, not the whole node count squared.
+- **`scene.rs`** a demo two-span Warren truss bridge, 20 nodes, 57 members,
+  with a diagonal in every cross-frame so the square section cannot shear.
 
 `web/` is `bridge-web`, the browser shell:
 
@@ -81,6 +84,7 @@ cargo test
 cargo run --example demo
 cargo run --example snap
 cargo run --example joints
+cargo run --release --example bench -- 20000   # load in kN per deck node
 ```
 
 ## In the browser
@@ -106,10 +110,40 @@ per deck node and the log lists the joints that failed. `web/pkg` is build
 output and is not in the repo, so run `build.sh` first.
 
 Checked in Chrome: the demo bridge settles to 0.0002 m of sag under 5 kN per
-deck node with no joint broken and a worst gain of 1.6e-11 J; at 400 kN per
-node the joints fail one after another (each between 28.6 and 30.0 deg), the
-bridge breaks into pieces and the pieces fall, with the energy ledger still
-showing no gain.
+deck node with no joint broken and a worst gain of 1.6e-11 J; at 12 MN per
+node (the slider's top end) the joints fail one after another (each between
+28.4 and 30.0 deg), the bridge breaks into pieces and the pieces fall, with the
+energy ledger still showing no gain.
+
+### Why a falling bridge used to crawl
+
+Two costs grew with the debris and neither was the physics:
+
+- **One dense solve over every node.** The tangent was assembled and factored
+  as a single system, so a bridge that had broken into forty pieces still paid
+  for one 300x300 factorisation. It is now assembled and solved per connected
+  piece (`Model::blocks`, `Model::assemble_block`): the same answer, since no
+  member crosses between pieces, and the cost is the sum of the pieces squared.
+- **Newton iterations that could not converge.** The clamp on one iteration's
+  displacement (`max_step`, 5 cm) is smaller than the motion of a piece already
+  falling at 30 m/s, so every step hit the clamp, ran all 50 iterations and
+  failed. The clamp now scales with the motion the step expects, and a solve
+  that stops improving its residual gives up after three stalled iterations
+  instead of grinding to 50.
+
+Measured with `cargo run --release --example bench -- <load_kn>`, which prints
+the wall time of 20 steps (one frame) per block:
+
+- Before the fix, at 2 MN per deck node, a frame after the bridge came apart
+  took 29 to 58 ms in release (8.5 s in a debug build), and the cost climbed
+  with the debris.
+- After it, at 20 MN per node, a frame in the middle of the collapse takes 1.6
+  to 2.3 ms, and the frames after a break cost about the same as the frames
+  before it.
+
+The page also adapts its steps per frame to the frame budget instead of
+stepping a fixed 20, so a slow frame slows the simulation rather than dropping
+the frame rate.
 
 `demo` builds the bridge, runs half a second of simulated time with 5 kN on
 every deck node, and prints the ledger: 500 of 500 steps converged, mid-span

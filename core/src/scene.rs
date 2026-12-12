@@ -72,6 +72,18 @@ pub fn demo_bridge() -> Scene {
         g.add_edge(d(i, 0), d(i, 1), s);
         g.add_edge(t(i, 0), t(i, 1), s);
     }
+    // Cross-frame diagonals: the four corners at a panel are a square in the
+    // y-z plane, and a square shears into a parallelogram under any transverse
+    // load. One diagonal per frame makes it two triangles, which cannot. They
+    // alternate direction panel to panel so the frames do not all lean the
+    // same way.
+    for i in 0..=panels {
+        if i % 2 == 0 {
+            g.add_edge(d(i, 0), t(i, 1), s);
+        } else {
+            g.add_edge(d(i, 1), t(i, 0), s);
+        }
+    }
     // Cross bracing on the top plane, one per panel.
     for i in 0..panels {
         g.add_edge(t(i, 0), t(i + 1, 1), s);
