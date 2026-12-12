@@ -1,0 +1,12 @@
+[package]
+name = "bridge-web"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bridge-core = { path = "../core" }
+nalgebra = "0.33"
+wasm-bindgen = "0.2"

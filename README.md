@@ -1,8 +1,9 @@
 # bridge-game
 
 A 3D bridge construction game. Bevy for the shell, a custom FEM solver for the
-structure. This crate is the solver and the graph; it has no Bevy dependency, so
-it builds and tests without a GPU.
+structure. `core/` is the solver and the graph and has no Bevy dependency, so
+it builds and tests without a GPU; `web/` is the wasm shell that runs it in a
+browser.
 
 ## What is here
 
@@ -23,6 +24,15 @@ it builds and tests without a GPU.
 - **`solver.rs`** implicit HHT-alpha with a Newton solve per step, plus the
   energy ledger.
 - **`scene.rs`** a demo two-span Warren truss bridge, 20 nodes, 52 members.
+
+`web/` is `bridge-web`, the browser shell:
+
+- **`src/lib.rs`** a `Game` object for JS: owns the model and the solver, steps
+  them, and exposes positions, member end points, axial forces, fixed flags and
+  the broken joints as flat arrays.
+- **`index.html`** the page: WebGL2, members coloured by axial force, mouse
+  orbit and zoom, a load slider and the run's numbers.
+- **`build.sh`** the wasm build and the `wasm-bindgen` step.
 
 ## Joints: the minimum angle is a failure rule
 
@@ -72,6 +82,34 @@ cargo run --example demo
 cargo run --example snap
 cargo run --example joints
 ```
+
+## In the browser
+
+`web/` is `bridge-web`, the wasm shell: it owns the model and the solver,
+steps them, and hands the page flat arrays (node positions, member end points,
+axial force per member, fixed flags, broken joints). No rendering in Rust, so
+the same crate can be driven by a Bevy shell later without touching the
+physics.
+
+```
+./web/build.sh                     # cargo build --target wasm32 + wasm-bindgen
+python3 -m http.server 8099 --directory web
+# open http://127.0.0.1:8099/index.html
+```
+
+`index.html` draws it with WebGL2 directly: members coloured by axial force
+(blue tension, red compression), supports amber, free joints pale, failed
+joints orange, a ground grid, orbit and zoom on the mouse. The HUD shows sim
+time, steps, node and member counts, the largest sag, the broken-joint count,
+the worst one-step energy gain and the minimum angle; the slider sets the load
+per deck node and the log lists the joints that failed. `web/pkg` is build
+output and is not in the repo, so run `build.sh` first.
+
+Checked in Chrome: the demo bridge settles to 0.0002 m of sag under 5 kN per
+deck node with no joint broken and a worst gain of 1.6e-11 J; at 400 kN per
+node the joints fail one after another (each between 28.6 and 30.0 deg), the
+bridge breaks into pieces and the pieces fall, with the energy ledger still
+showing no gain.
 
 `demo` builds the bridge, runs half a second of simulated time with 5 kN on
 every deck node, and prints the ledger: 500 of 500 steps converged, mid-span
