@@ -51,7 +51,9 @@ impl Default for Car {
             ride_height: 0.02,
             height: 1.3,
             half_width: 0.9,
-            y: 0.02,
+            // Placed by the game on top of the deck slab; `settle` corrects it
+            // on the first step anyway.
+            y: 0.0,
             fall_speed: 0.0,
             airborne: false,
         }
@@ -122,10 +124,11 @@ impl Car {
     }
 
     /// The deck height under the car, interpolated along the span, or `None`
-    /// if the car is off the end.
+    /// if the car is off the end. This is the surface the wheels stand on: the
+    /// top of the slab, not the chord it sits on.
     pub fn deck_height(&self, sc: &Scene, deck_y: &[f64]) -> Option<f64> {
         let (i, t) = station(&sc.deck_x, self.x)?;
-        Some(deck_y[i] * (1.0 - t) + deck_y[i + 1] * t)
+        Some(deck_y[i] * (1.0 - t) + deck_y[i + 1] * t + sc.deck_top)
     }
 
     /// The surface the car is standing on: the deck over the span, and the
@@ -134,8 +137,8 @@ impl Car {
     pub fn ground(&self, sc: &Scene, deck_y: &[f64]) -> f64 {
         match self.deck_height(sc, deck_y) {
             Some(h) => h,
-            None if self.x < sc.deck_x[0] => deck_y[0],
-            None => deck_y[deck_y.len() - 1],
+            None if self.x < sc.deck_x[0] => deck_y[0] + sc.deck_top,
+            None => deck_y[deck_y.len() - 1] + sc.deck_top,
         }
     }
 
@@ -264,11 +267,11 @@ mod tests {
         // A deck that has sagged by 5 cm.
         let deck_y: Vec<f64> = sc.deck_x.iter().map(|_| -0.05).collect();
         let h = car.deck_height(&sc, &deck_y).unwrap();
-        assert!((h + 0.05).abs() < 1e-12, "h = {h}");
+        assert!((h - (sc.deck_top - 0.05)).abs() < 1e-12, "h = {h}");
         car.settle(&sc, &deck_y, 1e-3);
         assert!(car.on_deck());
         assert!(
-            (car.y - (-0.05 + car.ride_height)).abs() < 1e-12,
+            (car.y - (sc.deck_top - 0.05 + car.ride_height)).abs() < 1e-12,
             "y = {}",
             car.y
         );
@@ -306,7 +309,11 @@ mod tests {
             car.settle(&sc, &flat, 1e-3);
         }
         assert!(car.on_deck(), "the car fell off the approach");
-        assert!((car.y - car.ride_height).abs() < 1e-12, "y = {}", car.y);
+        assert!(
+            (car.y - (sc.deck_top + car.ride_height)).abs() < 1e-12,
+            "y = {}",
+            car.y
+        );
     }
 
     #[test]
@@ -324,6 +331,10 @@ mod tests {
             }
         }
         assert!(car.on_deck(), "the car must land");
-        assert!((car.y - car.ride_height).abs() < 1e-9, "y = {}", car.y);
+        assert!(
+            (car.y - (sc.deck_top + car.ride_height)).abs() < 1e-9,
+            "y = {}",
+            car.y
+        );
     }
 }

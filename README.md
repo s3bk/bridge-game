@@ -25,9 +25,11 @@ browser.
   energy ledger. Each connected piece of the structure is assembled and solved
   as its own block, so a bridge that has broken into dozens of pieces costs the
   sum of the pieces squared, not the whole node count squared.
-- **`scene.rs`** a demo single-span through-truss bridge: 28 nodes, 83 members,
-  12 m span, 1.8 m deep, 2.4 m wide, with a diagonal in every cross-frame so
-  the square section cannot shear, and a deck line the car can drive on.
+- **`scene.rs`** a demo single-span deck truss: 28 nodes, 83 members, 12 m
+  span, 1.8 m deep, 2.4 m wide, with a diagonal in every cross-frame so the
+  square section cannot shear. The deck is the top chord and the truss hangs
+  below it, so the car drives over the bracing instead of through it: in a
+  through truss the cross frames pass through the traffic envelope.
 - **`car.rs`** the car: a moving load, not a rigid body. Its weight is split
   bilinearly between the deck stations it straddles, so it travels across the
   structure the way a wheel load does. It rides the deck, so it goes down when
@@ -40,8 +42,8 @@ browser.
   yielded flags, fixed flags, the deck surface, the car box and the broken
   joints as flat arrays.
 - **`index.html`** the page: WebGL2, members coloured by axial force, a shaded
-  deck slab and car, mouse orbit and zoom, a load slider, a car speed slider,
-  and the run's numbers.
+  deck slab and car, mouse orbit and zoom, a load slider, a car weight slider
+  and a car speed slider, and the run's numbers.
 - **`build.sh`** the wasm build and the `wasm-bindgen` step.
 
 ## Joints: the minimum angle is a failure rule
@@ -114,21 +116,20 @@ Two more things were needed for the same reason:
   length made it snap back to a length it no longer had any reason to hold.
 
 Measured with `cargo run --release --example collapse -- <load_kn>`, which
-prints the fastest node per frame: at 400 kN per deck node (the top of the
-page's slider) the span sags 2 m, the first joint fails at 0.2 s, and the
-fastest node over the whole run is 44.8 m/s, at the instant of that failure.
-After the break the debris falls at 10 to 12 m/s, which is free fall from the
-deck height. Before these changes the same run reached 148 m/s and the pieces
-left the scene.
+prints the fastest node per frame: at 400 kN per deck node the span sags 3.5 m
+and the fastest node over the whole run is 11.0 m/s, which is free fall. At
+600 kN, past what the bridge carries, the first joints fail at 0.16 s and the
+fastest node is 114 m/s, at the instant the span comes apart. Before these
+changes the same run reached 148 m/s and the pieces left the scene.
 
-The 44.8 m/s spike is the stored strain energy of a bridge loaded to three
-times its capacity being released when the joint gives, and it is what a
-member snapping back does. It is bounded now, because the member's force and
-its stored energy are both capped at its capacity; it used to be unbounded.
+The spike at failure is the stored strain energy of a bridge loaded past its
+capacity being released when the joints give, and it is what a member snapping
+back does. It is bounded now, because the member's force and its stored energy
+are both capped at its capacity; it used to be unbounded.
 
 `cargo run --release --example capacity` sweeps the load and shows where the
-demo bridge gives way: it carries 200 kN per deck node with 12.7 cm of sag and
-fails at 400 kN, which is why the page's slider stops there. A 30 t lorry on
+demo bridge gives way: it carries 400 kN per deck node with 80 cm of sag and
+fails at 800 kN, which is why the page's slider stops there. A 30 t lorry on
 the deck is 15 kN per node, a real fraction of that.
 
 ## The car
@@ -138,8 +139,11 @@ between the two deck stations it straddles and the two deck lines, so eight
 nodes carry it and the total is its weight however it is positioned. It drives
 in from before the span, crosses, and the next one comes along. It rides the
 deck, so it goes down with the sag and falls when the deck drops away under it
-(`Car::settle`). It is a 30 t lorry: a 2 t car is one percent of what this
-bridge carries and would not bend the deck at all.
+(`Car::settle`). It is a 30 t lorry by default: a 2 t car is one percent of
+what this bridge carries and would not bend the deck at all. The page's weight
+slider sets the mass from 1 to 60 t, and the load on the deck follows at once,
+so a heavy lorry bends the span while it stands on it. The mass belongs to the
+driver, not to the vehicle: it survives a reset and the next car inherits it.
 
 ## Stopping at the first failure
 
@@ -180,14 +184,14 @@ python3 -m http.server 8099 --directory web
 car, supports amber, free joints pale, failed joints orange, a ground grid,
 orbit and zoom on the mouse. The HUD shows sim time, steps, node and member
 counts, the largest sag, the broken-joint count, the worst one-step energy gain
-and the minimum angle; the sliders set the load per deck node and the car's
-speed, and the log lists the joints that failed. `web/pkg` is build output and
-is not in the repo, so run `build.sh` first.
+and the minimum angle; the sliders set the load per deck node, the car's weight
+and its speed, and the log lists the joints that failed. `web/pkg` is build
+output and is not in the repo, so run `build.sh` first.
 
-Checked in Chrome: the demo bridge settles to 0.0029 m of sag under its own
-weight plus the lorry with no joint broken and no energy gained; at 400 kN per
-deck node (the top of the slider) the first joint fails at 29.7 deg, the run
-stops there, and carrying on shows the span sag 2.1 m and drop, with the energy
+Checked in Chrome: the demo bridge settles to 0.006 m of sag under its own
+weight plus the 30 t lorry with no joint broken and no energy gained; at 600 kN
+per deck node with a 60 t lorry the first joint fails at 29.8 deg, the run
+stops there, and carrying on shows the span sag and drop, with the energy
 ledger still showing no gain.
 
 ### Why a falling bridge used to crawl

@@ -86,11 +86,11 @@ impl Game {
     pub fn set_car_on(&mut self, on: bool) {
         self.car_on = on;
         if !on {
-            self.car = Car::default();
+            self.car = self.fresh_car();
             self.car.x = -100.0;
         } else if self.car.gone(self.scene.span) || self.car.x < -50.0 {
             // Back to the start of the approach, ready for another run.
-            self.car = Car::default();
+            self.car = self.fresh_car();
         }
         self.apply_load();
     }
@@ -106,6 +106,26 @@ impl Game {
 
     pub fn car_speed(&self) -> f64 {
         self.car.speed * 3.6
+    }
+
+    /// Car mass in tonnes. The load it puts on the deck follows at once, so
+    /// the slider bends the bridge while the car is standing on it.
+    pub fn set_car_mass_t(&mut self, t: f64) {
+        self.car.mass = t.max(0.0) * 1e3;
+        self.apply_load();
+    }
+
+    pub fn car_mass_t(&self) -> f64 {
+        self.car.mass / 1e3
+    }
+
+    /// A fresh car that keeps the settings the sliders set: speed and mass
+    /// belong to the driver, not to the particular vehicle on the road.
+    fn fresh_car(&self) -> Car {
+        let mut car = Car::default();
+        car.speed = self.car.speed;
+        car.mass = self.car.mass;
+        car
     }
 
     /// Stop the run when the first joint fails, so the failure can be looked
@@ -155,9 +175,7 @@ impl Game {
                 if self.car.gone(self.scene.span) {
                     // Off the far end: another car comes along, so the demo
                     // keeps running without anyone pressing reset.
-                    let speed = self.car.speed;
-                    self.car = Car::default();
-                    self.car.speed = speed;
+                    self.car = self.fresh_car();
                 }
                 let deck_y = self.deck_heights();
                 self.car.settle(&self.scene, &deck_y, dt);
@@ -324,20 +342,14 @@ impl Game {
 
     /// The deck surface as triangles: x y z per vertex, six vertices per panel,
     /// plus the panel's normal so the page can shade it.
+    ///
+    /// The slab sits on top of the bottom chord and is `deck_top` thick, so the
+    /// car drives over the floor beams and the deck-plane diagonals instead of
+    /// through them, and the slab reads as a deck rather than as a sheet.
     pub fn deck_surface(&self) -> Vec<f32> {
         let mut out = Vec::new();
-        // The slab sits at the deck chord, so the car standing on it is at the
-        // deck height and not floating above it.
-        let half = 0.0;
-        for i in 0..self.scene.deck_line.len() - 1 {
-            let (l0, r0) = self.scene.deck_line[i];
-            let (l1, r1) = self.scene.deck_line[i + 1];
-            let p = |n: usize| {
-                let q = self.model.nodes[n].pos;
-                [q.x, q.y - half, q.z]
-            };
-            let (a, b, c, d) = (p(l0), p(r0), p(r1), p(l1));
-            // Two triangles, wound so the top face points up.
+        let top = self.scene.deck_top;
+        let mut quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| {
             for tri in [[a, b, c], [a, c, d]] {
                 for v in tri {
                     out.push(v[0] as f32);
@@ -345,11 +357,27 @@ impl Game {
                     out.push(v[2] as f32);
                 }
             }
+        };
+        for i in 0..self.scene.deck_line.len() - 1 {
+            let (l0, r0) = self.scene.deck_line[i];
+            let (l1, r1) = self.scene.deck_line[i + 1];
+            let p = |n: usize, dy: f64| {
+                let q = self.model.nodes[n].pos;
+                [q.x, q.y + dy, q.z]
+            };
+            // Top face, then the two side faces down to the chord. The slab
+            // sits on the chord, so the deck-plane bracing at chord level runs
+            // along its underside and the car drives over it.
+            quad(p(l0, top), p(r0, top), p(r1, top), p(l1, top));
+            for (a, b) in [(l0, l1), (r0, r1)] {
+                quad(p(a, 0.0), p(b, 0.0), p(b, top), p(a, top));
+            }
         }
         // The approach road at each end, so the car drives onto the bridge
-        // instead of appearing out of the air.
+        // instead of appearing out of the air. It is at the top of the slab,
+        // so the car does not step down at the abutment.
         let z = 1.2f32;
-        let y = 0.0f32;
+        let y = self.scene.deck_top as f32;
         let ends = [
             (-8.0f32, 0.0f32),
             (self.scene.span as f32, self.scene.span as f32 + 8.0),
@@ -388,11 +416,13 @@ impl Game {
     pub fn reset(&mut self) {
         let load = self.load / 1e3;
         let speed = self.car.speed;
+        let mass = self.car.mass;
         let car_on = self.car_on;
         let pause = self.pause_on_break;
         *self = Game::new();
         self.set_load_kn(load);
         self.car.speed = speed;
+        self.car.mass = mass;
         self.set_car_on(car_on);
         self.pause_on_break = pause;
     }
@@ -518,5 +548,23 @@ mod tests {
         }
         assert!(seen.len() > 4, "the load must move across the deck");
         assert!(g.car.x > 0.0, "the car must have driven in");
+    }
+
+    #[test]
+    fn a_heavier_car_loads_the_deck_more() {
+        let mut g = Game::new();
+        g.set_car_speed(0.0);
+        // Put the car over the middle of the span, where both axles are on the
+        // deck.
+        g.car.x = 6.0;
+        g.set_car_mass_t(10.0);
+        let light: f64 = g.model.external.iter().map(|f| -f.y).sum();
+        g.set_car_mass_t(40.0);
+        let heavy: f64 = g.model.external.iter().map(|f| -f.y).sum();
+        assert!(heavy > light * 3.5, "light {light}, heavy {heavy}");
+        assert!((g.car_mass_t() - 40.0).abs() < 1e-12);
+        // And the mass survives a reset, like the speed does.
+        g.reset();
+        assert!((g.car_mass_t() - 40.0).abs() < 1e-12);
     }
 }

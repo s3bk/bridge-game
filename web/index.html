@@ -45,11 +45,13 @@
   <div class="row"><span>min angle</span><span id="s-angle">30&deg;</span></div>
 
   <div class="sep"></div>
-  <input id="load" type="range" min="0" max="400" step="1" value="0">
+  <input id="load" type="range" min="0" max="800" step="1" value="0">
   <div class="row"><span>deck load</span><span id="s-load">0 kN / node</span></div>
 
   <div class="sep"></div>
   <div class="row"><span>car</span><span id="s-car">on the road</span></div>
+  <input id="mass" type="range" min="1" max="60" step="1" value="30">
+  <div class="row"><span>weight</span><span id="s-mass">30 t</span></div>
   <input id="speed" type="range" min="0" max="120" step="1" value="14">
   <div class="row"><span>speed</span><span id="s-speed">14 km/h</span></div>
 
@@ -239,7 +241,7 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 
 // ---------------------------------------------------------------- camera
-const cam = { yaw: -0.72, pitch: 0.22, dist: 15, target: [6, 0.6, 0] };
+const cam = { yaw: -0.72, pitch: 0.22, dist: 15, target: [6, -0.7, 0] };
 let dragging = false, lastX = 0, lastY = 0;
 canvas.addEventListener('pointerdown', (e) => {
   dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId);
@@ -273,14 +275,17 @@ function viewProj() {
 function buildGrid() {
   const v = [];
   const n = 24, step = 1;
+  // The floor reference sits below the truss, not at deck level: the deck is
+  // the top chord now, and a grid through the bridge would read as a member.
+  const y = -2.4;
   for (let i = -n; i <= n; i++) {
     const t = i * step;
     const major = i % 6 === 0;
     // Dim on purpose: the grid is a floor reference, and members have to read
     // against it.
     const c = major ? [0.085, 0.105, 0.135] : [0.055, 0.068, 0.088];
-    v.push(-n * step, 0, t, ...c, n * step, 0, t, ...c);
-    v.push(t, 0, -n * step, ...c, t, 0, n * step, ...c);
+    v.push(-n * step, y, t, ...c, n * step, y, t, ...c);
+    v.push(t, y, -n * step, ...c, t, y, n * step, ...c);
   }
   return new Float32Array(v);
 }
@@ -530,6 +535,11 @@ el('load').addEventListener('input', (e) => {
   el('s-load').textContent = kn.toFixed(0) + ' kN / node';
   if (game) game.set_load_kn(kn);
 });
+el('mass').addEventListener('input', (e) => {
+  const t = parseFloat(e.target.value);
+  el('s-mass').textContent = t.toFixed(0) + ' t';
+  if (game) game.set_car_mass_t(t);
+});
 el('speed').addEventListener('input', (e) => {
   const kmh = parseFloat(e.target.value);
   el('s-speed').textContent = kmh.toFixed(0) + ' km/h';
@@ -582,9 +592,11 @@ try {
   await init();
   game = new Game();
   game.set_car_speed(parseFloat(el('speed').value));
+  game.set_car_mass_t(parseFloat(el('mass').value));
   el('s-size').textContent = game.node_count() + ' / ' + game.edge_count();
   el('s-angle').textContent = game.min_angle_deg().toFixed(0) + '\u00b0';
   el('s-load').textContent = '0 kN / node';
+  el('s-mass').textContent = parseFloat(el('mass').value).toFixed(0) + ' t';
   el('s-speed').textContent = parseFloat(el('speed').value).toFixed(0) + ' km/h';
   requestAnimationFrame(frame);
 } catch (e) {

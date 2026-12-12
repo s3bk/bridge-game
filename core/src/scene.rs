@@ -1,10 +1,15 @@
-//! The demo scene: a single-span through-truss bridge with a deck.
+//! The demo scene: a single-span deck truss with the deck on top.
 //!
-//! Geometry is in metres. The deck runs along x from 0 to 12, the truss is
-//! 1.8 m deep and 2.4 m wide, and both ends are fixed. The deck is a slab
-//! between two longitudinal chords with a floor beam at every panel point, so
-//! a wheel load travels through the floor beam into the truss, which is the
-//! path a real deck takes.
+//! Geometry is in metres. The deck runs along x from 0 to 12 at y = 0, the
+//! truss hangs 1.8 m below it and is 2.4 m wide, and both deck ends are fixed
+//! to the abutments. The deck is a slab on top of the upper chord, so the car
+//! drives over the bracing instead of through it: in a through truss the cross
+//! frames pass through the traffic envelope, and a car drawn inside them is a
+//! car driving through steel.
+//!
+//! The deck nodes are the upper chord nodes, which is what a deck truss means:
+//! a wheel load goes into the slab, into the upper chord, and down through the
+//! verticals and diagonals to the lower chord and the abutments.
 //!
 //! Every pair of members at a joint keeps at least 30 degrees, which is the
 //! game's rule: two members that fold into each other have no joint left.
@@ -24,6 +29,10 @@ pub struct Scene {
     pub deck_x: Vec<f64>,
     /// Deck height with nothing loaded.
     pub deck_y: f64,
+    /// Height of the deck surface above the deck chord, in metres: the slab
+    /// sits on top of the upper chord, so the car drives over the bracing
+    /// instead of through it.
+    pub deck_top: f64,
     pub span: f64,
 }
 
@@ -39,13 +48,14 @@ pub fn demo_bridge() -> Scene {
     let panels = 6;
     let span = 12.0;
     let panel = span / panels as f64;
-    let height = 1.8;
+    let depth = 1.8;
     let half_width = 1.2;
 
-    // Two lines of deck nodes and two of top chord, one node per line per
-    // panel point.
+    // The deck line is the upper chord: two lines of nodes, one per panel
+    // point, with the ends fixed to the abutments. The lower chord hangs
+    // below it.
     let mut deck: Vec<[usize; 2]> = Vec::new();
-    let mut top: Vec<[usize; 2]> = Vec::new();
+    let mut low: Vec<[usize; 2]> = Vec::new();
     for i in 0..=panels {
         let x = panel * i as f64;
         let fixed = i == 0 || i == panels;
@@ -53,36 +63,39 @@ pub fn demo_bridge() -> Scene {
             g.add_node(Vector3::new(x, 0.0, -half_width), fixed),
             g.add_node(Vector3::new(x, 0.0, half_width), fixed),
         ]);
-        top.push([
-            g.add_node(Vector3::new(x, height, -half_width), false),
-            g.add_node(Vector3::new(x, height, half_width), false),
+        low.push([
+            g.add_node(Vector3::new(x, -depth, -half_width), false),
+            g.add_node(Vector3::new(x, -depth, half_width), false),
         ]);
     }
 
-    // Chords.
+    // Chords, top and bottom.
     for i in 0..panels {
         for k in 0..2 {
             g.add_edge(deck[i][k], deck[i + 1][k], s);
-            g.add_edge(top[i][k], top[i + 1][k], s);
+            g.add_edge(low[i][k], low[i + 1][k], s);
         }
     }
 
     for i in 0..=panels {
         for k in 0..2 {
-            g.add_edge(deck[i][k], top[i][k], s);
+            // Vertical post.
+            g.add_edge(deck[i][k], low[i][k], s);
         }
-        // Floor beam: the car's weight arrives here.
+        // Floor beam at the bottom and cross member at the top.
+        g.add_edge(low[i][0], low[i][1], s);
         g.add_edge(deck[i][0], deck[i][1], s);
-        g.add_edge(top[i][0], top[i][1], s);
-        // Cross-frame diagonal. The four corners at a panel are a rectangle in
-        // the y-z plane, and a rectangle shears into a parallelogram under any
-        // transverse load. One diagonal per frame makes it two triangles,
-        // which cannot. They alternate so the frames do not all lean the same
-        // way.
+        // Cross-frame diagonal. The four corners at a panel point are a
+        // rectangle in the y-z plane, and a rectangle shears into a
+        // parallelogram under any transverse load. One diagonal per frame
+        // makes it two triangles, which cannot. It runs from the deck down to
+        // the far side of the lower chord, so it is entirely below the slab
+        // and the car never meets it. They alternate so the frames do not all
+        // lean the same way.
         if i % 2 == 0 {
-            g.add_edge(deck[i][0], top[i][1], s);
+            g.add_edge(deck[i][0], low[i][1], s);
         } else {
-            g.add_edge(deck[i][1], top[i][0], s);
+            g.add_edge(deck[i][1], low[i][0], s);
         }
     }
 
@@ -90,16 +103,17 @@ pub fn demo_bridge() -> Scene {
         for k in 0..2 {
             // Side diagonals, alternating so they do not cross.
             if i % 2 == 0 {
-                g.add_edge(deck[i][k], top[i + 1][k], s);
+                g.add_edge(deck[i][k], low[i + 1][k], s);
             } else {
-                g.add_edge(top[i][k], deck[i + 1][k], s);
+                g.add_edge(low[i][k], deck[i + 1][k], s);
             }
         }
-        // One diagonal per panel in the deck plane and in the top plane, or
+        // One diagonal per panel in the deck plane and in the lower plane, or
         // the plane shears: the transverse members and the chords alone are a
-        // rectangle, and a rectangle is a mechanism.
+        // rectangle, and a rectangle is a mechanism. The deck-plane one is
+        // under the slab, so the car drives over it.
         g.add_edge(deck[i][0], deck[i + 1][1], s);
-        g.add_edge(top[i][0], top[i + 1][1], s);
+        g.add_edge(low[i][0], low[i + 1][1], s);
     }
 
     let deck_nodes: Vec<usize> = deck.iter().flat_map(|d| [d[0], d[1]]).collect();
@@ -109,6 +123,7 @@ pub fn demo_bridge() -> Scene {
         deck_line: deck.iter().map(|d| (d[0], d[1])).collect(),
         deck_x: (0..=panels).map(|i| panel * i as f64).collect(),
         deck_y: 0.0,
+        deck_top: 0.25,
         span,
     }
 }
@@ -166,6 +181,25 @@ mod tests {
             assert!((sc.graph.nodes[r].pos.x - x).abs() < 1e-12);
             assert!(sc.graph.nodes[l].pos.y.abs() < 1e-12);
             assert!(sc.graph.nodes[l].pos.z < sc.graph.nodes[r].pos.z);
+        }
+    }
+
+    #[test]
+    fn the_truss_hangs_below_the_deck() {
+        // The deck is the upper chord: every member that is not in the deck
+        // plane must be at or below it, so nothing crosses the traffic
+        // envelope above the slab.
+        let sc = demo_bridge();
+        let deck: std::collections::HashSet<usize> = sc.deck_nodes.iter().copied().collect();
+        for e in &sc.graph.edges {
+            let a = sc.graph.nodes[e.a].pos;
+            let b = sc.graph.nodes[e.b].pos;
+            assert!(a.y <= 1e-12 && b.y <= 1e-12, "member above the deck");
+            // A member with both ends on the deck is in the deck plane, under
+            // the slab; anything else goes down into the truss.
+            if deck.contains(&e.a) && deck.contains(&e.b) {
+                assert!(a.y.abs() < 1e-12 && b.y.abs() < 1e-12);
+            }
         }
     }
 }
