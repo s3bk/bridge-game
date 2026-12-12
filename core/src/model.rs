@@ -28,9 +28,20 @@ pub struct Model {
     pub gravity: Vector3<f64>,
     /// Point loads per node, in newtons. Positive y is up.
     pub external: Vec<Vector3<f64>>,
-    /// Penalty stiffness for the minimum-angle constraint.
+    /// Penalty stiffness for the minimum-angle spring. Only used when
+    /// `angle_spring` is on; the joint-break rule is the default instead.
     pub angle_stiffness: f64,
+    /// Hold the minimum angle with a one-sided spring instead of breaking the
+    /// joint. Off by default: a joint that folds past the minimum fails.
+    pub angle_spring: bool,
+    /// Minimum angle between two members at a joint, in radians. Below it the
+    /// joint fails.
     pub min_angle: f64,
+    /// Break joints below the minimum angle (the game rule). With this off and
+    /// `angle_spring` on, the angle is held by a spring instead.
+    pub joint_break: bool,
+    /// Joints that have failed, oldest first.
+    pub broken: Vec<Break>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,11 +58,63 @@ pub struct AngleData {
     pub node: usize,
     pub a: usize,
     pub b: usize,
+    /// The two members that meet at `node`.
+    pub e1: usize,
+    pub e2: usize,
+}
+
+/// A joint that failed: two members at `node` folded closer than the minimum
+/// angle, so their connection is broken and the node was split.
+#[derive(Clone, Debug)]
+pub struct Break {
+    pub node: usize,
+    /// The two members whose angle triggered it.
+    pub edges: (usize, usize),
+    pub angle_deg: f64,
+    pub min_deg: f64,
+    /// The nodes the joint became: the original plus one per further member.
+    pub pieces: Vec<usize>,
+}
+
+/// Every pair of members meeting at a node, with the edge indices.
+fn angles_from_edges(n_nodes: usize, edges: &[EdgeData]) -> Vec<AngleData> {
+    let mut out = Vec::new();
+    for n in 0..n_nodes {
+        let inc: Vec<usize> = edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.a == n || e.b == n)
+            .map(|(i, _)| i)
+            .collect();
+        for i in 0..inc.len() {
+            for j in (i + 1)..inc.len() {
+                let (e1, e2) = (inc[i], inc[j]);
+                let a = if edges[e1].a == n {
+                    edges[e1].b
+                } else {
+                    edges[e1].a
+                };
+                let b = if edges[e2].a == n {
+                    edges[e2].b
+                } else {
+                    edges[e2].a
+                };
+                out.push(AngleData {
+                    node: n,
+                    a,
+                    b,
+                    e1,
+                    e2,
+                });
+            }
+        }
+    }
+    out
 }
 
 impl Model {
     pub fn from_graph(g: &Graph, angle_stiffness: f64) -> Self {
-        let nodes = g
+        let nodes: Vec<NodeState> = g
             .nodes
             .iter()
             .map(|n| NodeState {
@@ -60,7 +123,7 @@ impl Model {
                 fixed: n.fixed,
             })
             .collect();
-        let edges = g
+        let edges: Vec<EdgeData> = g
             .edges
             .iter()
             .map(|e| EdgeData {
@@ -71,11 +134,7 @@ impl Model {
                 mass_per_len: e.section.mass_per_len(),
             })
             .collect();
-        let angles = g
-            .edge_pairs()
-            .into_iter()
-            .map(|(node, a, b)| AngleData { node, a, b })
-            .collect();
+        let angles = angles_from_edges(nodes.len(), &edges);
         Self {
             nodes,
             edges,
@@ -83,8 +142,98 @@ impl Model {
             gravity: Vector3::new(0.0, -9.81, 0.0),
             external: vec![Vector3::zeros(); g.nodes.len()],
             angle_stiffness,
+            angle_spring: false,
             min_angle: g.min_angle,
+            broken: Vec::new(),
+            joint_break: true,
         }
+    }
+
+    /// Break every joint whose angle has folded below the minimum.
+    ///
+    /// The rule: two members at one joint must keep at least `min_angle`
+    /// between them. If they do not, their connection is broken, so each of
+    /// the two is detached from the joint onto a node of its own at the same
+    /// position and velocity. The rest of the joint stays welded. Breaking is
+    /// permanent and costs no energy (with no angle spring there is none to
+    /// lose), so the ledger stays exact.
+    ///
+    /// Returns what broke, oldest first. Loops, because detaching a member can
+    /// leave another pair below the limit.
+    pub fn break_joints(&mut self) -> Vec<Break> {
+        let mut out = Vec::new();
+        if !self.joint_break {
+            return out;
+        }
+        let min_deg = self.min_angle.to_degrees();
+        loop {
+            let mut found = None;
+            for ang in &self.angles {
+                let Some(th) = self.angle_at_deg(ang.node, ang.a, ang.b) else {
+                    continue;
+                };
+                if th < min_deg {
+                    found = Some((ang.clone(), th));
+                    break;
+                }
+            }
+            let Some((ang, th)) = found else { break };
+
+            // Split the joint: one node per member that was involved. With
+            // exactly two members the original node keeps the first one, so no
+            // empty node is left behind; with more, the other members stay
+            // welded at the original node and only these two come apart.
+            let incident = self
+                .edges
+                .iter()
+                .filter(|e| e.a == ang.node || e.b == ang.node)
+                .count();
+            let mut pieces = Vec::new();
+            if incident <= 2 {
+                pieces.push(ang.node);
+                pieces.push(self.detach(ang.node, ang.e2));
+            } else {
+                for e in [ang.e1, ang.e2] {
+                    pieces.push(self.detach(ang.node, e));
+                }
+            }
+            // Every pair at that joint that involved either member is gone.
+            self.angles.retain(|a| {
+                !(a.node == ang.node
+                    && (a.e1 == ang.e1 || a.e1 == ang.e2 || a.e2 == ang.e1 || a.e2 == ang.e2))
+            });
+            let br = Break {
+                node: ang.node,
+                edges: (ang.e1, ang.e2),
+                angle_deg: th,
+                min_deg,
+                pieces,
+            };
+            self.broken.push(br.clone());
+            out.push(br);
+        }
+        out
+    }
+
+    /// Move one end of `edge` off `node` onto a fresh node at the same place.
+    /// The new node is never fixed: a member that tore out of a support is
+    /// free at that end.
+    fn detach(&mut self, node: usize, edge: usize) -> usize {
+        let pos = self.nodes[node].pos;
+        let vel = self.nodes[node].vel;
+        let new = self.nodes.len();
+        self.nodes.push(NodeState {
+            pos,
+            vel,
+            fixed: false,
+        });
+        self.external.push(Vector3::zeros());
+        if self.edges[edge].a == node {
+            self.edges[edge].a = new;
+        } else {
+            self.edges[edge].b = new;
+        }
+        new
     }
 
     pub fn ndof(&self) -> usize {
@@ -177,6 +326,9 @@ impl Model {
         }
 
         for ang in &self.angles {
+            if !self.angle_spring {
+                break;
+            }
             let pn = Vector3::new(
                 x[dof(ang.node, 0)],
                 x[dof(ang.node, 1)],
@@ -184,13 +336,8 @@ impl Model {
             );
             let pa = Vector3::new(x[dof(ang.a, 0)], x[dof(ang.a, 1)], x[dof(ang.a, 2)]);
             let pb = Vector3::new(x[dof(ang.b, 0)], x[dof(ang.b, 1)], x[dof(ang.b, 2)]);
-            let Some(ev) = fem::angle_penalty(
-                &pn,
-                &pa,
-                &pb,
-                self.min_angle,
-                self.angle_stiffness,
-            ) else {
+            let Some(ev) = fem::angle_penalty(&pn, &pa, &pb, self.min_angle, self.angle_stiffness)
+            else {
                 continue;
             };
             let idx = [ang.node, ang.a, ang.b];
@@ -232,6 +379,9 @@ impl Model {
             }
         }
         for ang in &self.angles {
+            if !self.angle_spring {
+                break;
+            }
             let pn = Vector3::new(
                 x[dof(ang.node, 0)],
                 x[dof(ang.node, 1)],

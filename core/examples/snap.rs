@@ -27,7 +27,10 @@ fn truss(load: f64, height: f64) -> (Model, usize) {
 fn main() {
     let height = 0.05;
     println!("shallow two-bar truss, h = {height} m, span 2 m");
-    println!("{:>10}  {:>10}  {:>10}  {:>6}  {:>6}  {:>10}", "P [N]", "apex x", "apex y", "conv", "sing", "dE/E");
+    println!(
+        "{:>10}  {:>10}  {:>10}  {:>6}  {:>6}  {:>10}",
+        "P [N]", "apex x", "apex y", "conv", "sing", "dE/E"
+    );
     for &load in &[1.0e3, 5.0e3, 1.0e4, 2.0e4, 3.0e4, 5.0e4, 1.0e5, 2.0e5] {
         let (mut m, apex) = truss(load, height);
         // A tiny lateral nudge so the symmetric solution is not the only one.

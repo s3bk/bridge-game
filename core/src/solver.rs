@@ -40,6 +40,8 @@ pub struct StepReport {
     /// Energy removed by the projection, in joules. Zero when the step did not
     /// gain anything.
     pub energy_projected: f64,
+    /// Joints that failed during this step (below the minimum angle).
+    pub broke: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -148,9 +150,8 @@ impl Solver {
             iters = it + 1;
             let a_new = (x.clone() - x_n.clone() - v_n.clone() * dt) / (beta * dt * dt)
                 - a_n.clone() * ((0.5 - beta) / beta);
-            let v_new = v_n.clone()
-                + a_n.clone() * ((1.0 - gamma) * dt)
-                + a_new.clone() * (gamma * dt);
+            let v_new =
+                v_n.clone() + a_n.clone() * ((1.0 - gamma) * dt) + a_new.clone() * (gamma * dt);
 
             let (r, k) = model.assemble(&x);
 
@@ -162,8 +163,8 @@ impl Solver {
             if self.rayleigh_mass != 0.0 || self.rayleigh_stiffness != 0.0 {
                 let kv = &k * &v_new;
                 for i in 0..n {
-                    res[i] += self.rayleigh_mass * mass[i] * v_new[i]
-                        + self.rayleigh_stiffness * kv[i];
+                    res[i] +=
+                        self.rayleigh_mass * mass[i] * v_new[i] + self.rayleigh_stiffness * kv[i];
                 }
             }
 
@@ -253,6 +254,32 @@ impl Solver {
         }
 
         model.set_velocities(&v_final);
+        // The joint rule: a joint whose members folded below the minimum angle
+        // fails. Detaching a member onto a node of its own at the same place
+        // and velocity changes no energy, so the ledger stays exact.
+        let old_n = model.nodes.len();
+        let broke = model.break_joints().len();
+        let (x, v_final) = if broke > 0 {
+            // New nodes: the state vectors grew. Pad the stored acceleration,
+            // giving each new node the acceleration of the joint it left.
+            let mut acc = DVector::zeros(model.ndof());
+            for i in 0..self.prev_acc.len().min(acc.len()) {
+                acc[i] = self.prev_acc[i];
+            }
+            for br in &model.broken {
+                for &p in &br.pieces {
+                    if p >= old_n {
+                        for c in 0..3 {
+                            acc[dof(p, c)] = acc[dof(br.node, c)];
+                        }
+                    }
+                }
+            }
+            self.prev_acc = acc;
+            (model.positions(), model.velocities())
+        } else {
+            (x, v_final)
+        };
         let e_after_final = model.total_energy(&x, &v_final);
 
         StepReport {
@@ -266,6 +293,7 @@ impl Solver {
             external_work,
             energy_error,
             energy_projected,
+            broke,
         }
     }
 
@@ -443,9 +471,9 @@ mod tests {
     }
 
     #[test]
-    fn angle_constraint_pushes_a_folding_joint_open() {
+    fn angle_spring_holds_a_folding_joint_open() {
         // Two members meeting at a node at 10 deg, with the minimum at 25 deg.
-        // The penalty must open the angle, and the energy must not rise.
+        // With the spring on instead of the break rule, it must open the angle.
         let mut g = Graph::new(25.0);
         let s = Section::new(0.002, 2.1e11, 7850.0);
         let n = g.add_node(Vector3::new(0.0, 0.0, 0.0), true);
@@ -457,17 +485,98 @@ mod tests {
         assert!(before < 25.0, "test setup: {before} deg");
 
         let mut m = Model::from_graph(&g, 1e7);
+        m.joint_break = false;
+        m.angle_spring = true;
         m.gravity = Vector3::zeros();
         let mut s = Solver::new(1e-4, -0.05);
         let reports = s.run(&mut m, 0.2);
 
-        let after = m
-            .angle_at_deg(n, a, b)
-            .expect("nodes must not coincide");
+        let after = m.angle_at_deg(n, a, b).expect("nodes must not coincide");
         assert!(after > before, "angle did not open: {before} -> {after}");
         assert!(after > 20.0, "angle barely moved: {after} deg");
+        assert!(m.broken.is_empty(), "the spring must not break the joint");
         let scale = energy_scale(&reports);
         assert!(Solver::worst_gain(&reports) <= 1e-6 * scale);
+    }
+
+    #[test]
+    fn folded_joint_breaks_instead_of_holding() {
+        // The default rule: 10 deg at a joint with a 30 deg minimum is a
+        // failure. The two members come apart, each on its own node, and the
+        // break costs no energy.
+        let mut g = Graph::new(30.0);
+        let s = Section::new(0.002, 2.1e11, 7850.0);
+        let n = g.add_node(Vector3::new(0.0, 0.0, 0.0), true);
+        let a = g.add_node(Vector3::new(1.0, 0.0, 0.0), false);
+        let b = g.add_node(Vector3::new(0.985, 0.174, 0.0), false);
+        g.add_edge(n, a, s);
+        g.add_edge(n, b, s);
+
+        let mut m = Model::from_graph(&g, 1e7);
+        m.gravity = Vector3::zeros();
+        let mut s = Solver::new(1e-4, -0.05);
+        let reports = s.run(&mut m, 0.01);
+
+        assert_eq!(m.broken.len(), 1, "the joint must fail: {:?}", m.broken);
+        let br = &m.broken[0];
+        assert_eq!(br.node, n);
+        assert!(br.angle_deg < 30.0);
+        // Two members, two separate nodes now: nothing meets at `n`.
+        assert_eq!(br.pieces.len(), 2);
+        assert_ne!(br.pieces[0], br.pieces[1]);
+        // The members no longer share a node, so the joint is gone.
+        assert_ne!(m.edges[0].a, m.edges[1].a);
+        assert_ne!(m.edges[0].b, m.edges[1].b);
+        assert_eq!(reports.iter().map(|r| r.broke).sum::<usize>(), 1);
+        // A break moves no mass and stores no energy.
+        let scale = energy_scale(&reports);
+        assert!(Solver::worst_gain(&reports) <= 1e-6 * scale);
+    }
+
+    #[test]
+    fn three_member_joint_sheds_only_the_folded_pair() {
+        // Three members at one node: two of them fold to 10 deg, the third is
+        // at 90 deg to both. Only the folded pair comes apart; the third stays
+        // welded at the original node.
+        let mut g = Graph::new(30.0);
+        let s = Section::new(0.002, 2.1e11, 7850.0);
+        let n = g.add_node(Vector3::new(0.0, 0.0, 0.0), true);
+        let a = g.add_node(Vector3::new(1.0, 0.0, 0.0), false);
+        let b = g.add_node(Vector3::new(0.985, 0.174, 0.0), false);
+        let c = g.add_node(Vector3::new(0.0, 0.0, 1.0), false);
+        g.add_edge(n, a, s);
+        g.add_edge(n, b, s);
+        g.add_edge(n, c, s);
+        let mut m = Model::from_graph(&g, 1e7);
+        m.gravity = Vector3::zeros();
+        let mut s = Solver::new(1e-4, -0.05);
+        s.run(&mut m, 0.01);
+
+        assert_eq!(m.broken.len(), 1, "{:?}", m.broken);
+        let br = &m.broken[0];
+        assert_eq!(br.pieces.len(), 2);
+        // The third member is still on the original node.
+        assert!(m.edges[2].a == n || m.edges[2].b == n);
+        // The folded pair is not.
+        assert!(m.edges[0].a != n && m.edges[0].b != n);
+        assert!(m.edges[1].a != n && m.edges[1].b != n);
+    }
+
+    #[test]
+    fn joint_above_the_minimum_survives() {
+        let mut g = Graph::new(30.0);
+        let s = Section::new(0.002, 2.1e11, 7850.0);
+        let n = g.add_node(Vector3::new(0.0, 0.0, 0.0), true);
+        let a = g.add_node(Vector3::new(1.0, 0.0, 0.0), false);
+        let b = g.add_node(Vector3::new(0.0, 1.0, 0.0), false);
+        g.add_edge(n, a, s);
+        g.add_edge(n, b, s);
+        let mut m = Model::from_graph(&g, 1e7);
+        m.gravity = Vector3::zeros();
+        let mut s = Solver::new(1e-4, -0.05);
+        s.run(&mut m, 0.01);
+        assert!(m.broken.is_empty(), "a 90 deg joint must hold");
+        assert_eq!(m.nodes.len(), 3);
     }
 
     #[test]

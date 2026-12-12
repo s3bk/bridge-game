@@ -63,6 +63,11 @@ fn main() {
         "energy removed by projection: {:.3e} J over the run",
         Solver::total_projected(&reports)
     );
+    println!(
+        "joints broken (below {:.0} deg): {}",
+        g.min_angle.to_degrees(),
+        m.broken.len()
+    );
 
     // A few nodes, so the shape is visible in text.
     println!("\nmid-span deck nodes (x, y, z):");

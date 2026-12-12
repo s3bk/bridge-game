@@ -18,7 +18,7 @@ pub fn steel() -> Section {
 }
 
 pub fn demo_bridge() -> Scene {
-    let mut g = Graph::new(25.0);
+    let mut g = Graph::new(30.0);
     let s = steel();
 
     let span = 6.0;
