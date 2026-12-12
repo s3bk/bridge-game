@@ -1,13 +1,14 @@
 //! The browser shell for the bridge game.
 //!
-//! This is the thin layer between `bridge-core` and a page: it owns the model
-//! and the solver, steps them, and hands the renderer flat arrays of node
-//! positions, member end points and member forces. No rendering happens here,
-//! so the same crate can be driven by a Bevy shell later without touching the
-//! physics.
+//! This is the thin layer between `bridge-core` and a page: it owns the model,
+//! the solver and the car, steps them, and hands the renderer flat arrays of
+//! node positions, member end points, member forces, the deck surface and the
+//! car. No rendering happens here, so the same crate can be driven by a Bevy
+//! shell later without touching the physics.
 
+use bridge_core::car::Car;
 use bridge_core::model::Model;
-use bridge_core::scene;
+use bridge_core::scene::{self, Scene};
 use bridge_core::solver::Solver;
 use nalgebra::Vector3;
 use wasm_bindgen::prelude::*;
@@ -17,9 +18,16 @@ use wasm_bindgen::prelude::*;
 pub struct Game {
     model: Model,
     solver: Solver,
-    deck: Vec<usize>,
+    scene: Scene,
+    car: Car,
     /// Load on each deck node, in newtons, downwards.
     load: f64,
+    /// Whether the car is driving.
+    car_on: bool,
+    /// Stop the simulation when the first joint fails.
+    pause_on_break: bool,
+    /// Set when a step broke a joint and the run stopped for it.
+    paused_by_break: bool,
     steps: usize,
     worst_gain: f64,
     projected: f64,
@@ -33,7 +41,14 @@ impl Game {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Game {
         let sc = scene::demo_bridge();
-        let model = Model::from_graph(&sc.graph, 1e7);
+        let mut model = Model::from_graph(&sc.graph, 1e7);
+        // A load on a deck that has fallen away is a load on nothing: it fades
+        // out below the deck, so a collapsed span is not pumped full of energy
+        // by its own traffic. The floor is where the deck has genuinely gone,
+        // not where it has merely sagged: a deck two metres down is still
+        // carrying its traffic.
+        model.load_floor = -2.0;
+        model.load_taper = 1.0;
         let min_angle_deg = model.min_angle.to_degrees();
         let mut solver = Solver::new(1e-3, -0.05);
         solver.rayleigh_stiffness = 1e-4;
@@ -41,8 +56,12 @@ impl Game {
         let mut g = Game {
             model,
             solver,
-            deck: sc.deck_nodes,
-            load: 5.0e3,
+            scene: sc,
+            car: Car::default(),
+            load: 0.0,
+            car_on: true,
+            pause_on_break: true,
+            paused_by_break: false,
             steps: 0,
             worst_gain: f64::NEG_INFINITY,
             projected: 0.0,
@@ -63,16 +82,93 @@ impl Game {
         self.load / 1e3
     }
 
+    /// Put the car on the road, or take it off.
+    pub fn set_car_on(&mut self, on: bool) {
+        self.car_on = on;
+        if !on {
+            self.car = Car::default();
+            self.car.x = -100.0;
+        } else if self.car.gone(self.scene.span) || self.car.x < -50.0 {
+            // Back to the start of the approach, ready for another run.
+            self.car = Car::default();
+        }
+        self.apply_load();
+    }
+
+    pub fn car_on(&self) -> bool {
+        self.car_on
+    }
+
+    /// Car speed in km/h.
+    pub fn set_car_speed(&mut self, kmh: f64) {
+        self.car.speed = (kmh / 3.6).max(0.0);
+    }
+
+    pub fn car_speed(&self) -> f64 {
+        self.car.speed * 3.6
+    }
+
+    /// Stop the run when the first joint fails, so the failure can be looked
+    /// at instead of scrolling past.
+    pub fn set_pause_on_break(&mut self, on: bool) {
+        self.pause_on_break = on;
+    }
+
+    pub fn pause_on_break(&self) -> bool {
+        self.pause_on_break
+    }
+
+    /// True if the run stopped because a joint failed. Cleared by `resume`.
+    pub fn paused_by_break(&self) -> bool {
+        self.paused_by_break
+    }
+
+    /// Carry on after a break stopped the run.
+    pub fn resume(&mut self) {
+        self.paused_by_break = false;
+    }
+
     /// Advance the simulation by `n` steps of the solver's own dt.
-    pub fn step(&mut self, n: usize) {
+    ///
+    /// Returns the number of steps actually taken: fewer than `n` when a joint
+    /// failed and the run is set to stop for it.
+    pub fn step(&mut self, n: usize) -> usize {
+        if self.paused_by_break {
+            return 0;
+        }
+        let dt = self.solver.dt;
+        let mut taken = 0;
         for _ in 0..n {
+            let before = self.model.broken.len();
             let r = self.solver.step(&mut self.model);
             self.steps += 1;
+            taken += 1;
             if r.energy_error > self.worst_gain {
                 self.worst_gain = r.energy_error;
             }
             self.projected += r.energy_projected;
+            // The car drives and follows the deck. It is advanced after the
+            // solve, so the load it applies next step is the load at the
+            // position it has reached.
+            if self.car_on {
+                self.car.advance(dt, self.scene.span);
+                if self.car.gone(self.scene.span) {
+                    // Off the far end: another car comes along, so the demo
+                    // keeps running without anyone pressing reset.
+                    let speed = self.car.speed;
+                    self.car = Car::default();
+                    self.car.speed = speed;
+                }
+                let deck_y = self.deck_heights();
+                self.car.settle(&self.scene, &deck_y, dt);
+            }
+            self.apply_load();
+            if self.model.broken.len() > before && self.pause_on_break {
+                self.paused_by_break = true;
+                break;
+            }
         }
+        taken
     }
 
     /// Simulated time, in seconds.
@@ -122,9 +218,26 @@ impl Game {
             let pb = self.model.nodes[e.b].pos;
             let l = (pb - pa).norm();
             let strain = if e.l0 > 1e-9 { (l - e.l0) / e.l0 } else { 0.0 };
-            out.push((e.ea * strain / 1e3) as f32);
+            let f = (e.ea * strain).clamp(-e.caps.compression, e.caps.tension);
+            out.push((f / 1e3) as f32);
         }
         out
+    }
+
+    /// 1 for a member at its capacity (yielding or buckling), 0 otherwise.
+    pub fn yielded_flags(&self) -> Vec<u8> {
+        self.model
+            .edges
+            .iter()
+            .map(|e| {
+                let pa = self.model.nodes[e.a].pos;
+                let pb = self.model.nodes[e.b].pos;
+                let l = (pb - pa).norm();
+                let strain = if e.l0 > 1e-9 { (l - e.l0) / e.l0 } else { 0.0 };
+                let f = e.ea * strain;
+                (f > e.caps.tension || f < -e.caps.compression) as u8
+            })
+            .collect()
     }
 
     /// 1 for a fixed node, 0 otherwise.
@@ -200,21 +313,117 @@ impl Game {
         worst
     }
 
+    /// Height of each deck station, averaged over the two deck lines.
+    pub fn deck_heights(&self) -> Vec<f64> {
+        self.scene
+            .deck_line
+            .iter()
+            .map(|&(l, r)| 0.5 * (self.model.nodes[l].pos.y + self.model.nodes[r].pos.y))
+            .collect()
+    }
+
+    /// The deck surface as triangles: x y z per vertex, six vertices per panel,
+    /// plus the panel's normal so the page can shade it.
+    pub fn deck_surface(&self) -> Vec<f32> {
+        let mut out = Vec::new();
+        // The slab sits at the deck chord, so the car standing on it is at the
+        // deck height and not floating above it.
+        let half = 0.0;
+        for i in 0..self.scene.deck_line.len() - 1 {
+            let (l0, r0) = self.scene.deck_line[i];
+            let (l1, r1) = self.scene.deck_line[i + 1];
+            let p = |n: usize| {
+                let q = self.model.nodes[n].pos;
+                [q.x, q.y - half, q.z]
+            };
+            let (a, b, c, d) = (p(l0), p(r0), p(r1), p(l1));
+            // Two triangles, wound so the top face points up.
+            for tri in [[a, b, c], [a, c, d]] {
+                for v in tri {
+                    out.push(v[0] as f32);
+                    out.push(v[1] as f32);
+                    out.push(v[2] as f32);
+                }
+            }
+        }
+        // The approach road at each end, so the car drives onto the bridge
+        // instead of appearing out of the air.
+        let z = 1.2f32;
+        let y = 0.0f32;
+        let ends = [
+            (-8.0f32, 0.0f32),
+            (self.scene.span as f32, self.scene.span as f32 + 8.0),
+        ];
+        for (x0, x1) in ends {
+            for tri in [
+                [[x0, y, -z], [x1, y, -z], [x1, y, z]],
+                [[x0, y, -z], [x1, y, z], [x0, y, z]],
+            ] {
+                for v in tri {
+                    out.extend_from_slice(&v);
+                }
+            }
+        }
+        out
+    }
+
+    /// The car, as a box: centre x y z, then half extents x y z, then a flag
+    /// for whether it is in the air.
+    pub fn car_box(&self) -> Vec<f32> {
+        if !self.car_on || self.car.gone(self.scene.span) {
+            return Vec::new();
+        }
+        vec![
+            self.car.x as f32,
+            (self.car.y + 0.5 * self.car.height) as f32,
+            0.0,
+            (0.5 * self.car.wheelbase) as f32,
+            (0.5 * self.car.height) as f32,
+            self.car.half_width as f32,
+            self.car.airborne as u8 as f32,
+        ]
+    }
+
     /// Start over with the same scene and the same load.
     pub fn reset(&mut self) {
-        let load = self.load;
+        let load = self.load / 1e3;
+        let speed = self.car.speed;
+        let car_on = self.car_on;
+        let pause = self.pause_on_break;
         *self = Game::new();
-        self.set_load_kn(load / 1e3);
+        self.set_load_kn(load);
+        self.car.speed = speed;
+        self.set_car_on(car_on);
+        self.pause_on_break = pause;
     }
 }
 
 impl Game {
+    /// Put the deck load and the car's weight on the model.
+    ///
+    /// The load is a force, not a mass. Adding its mass as well looks more
+    /// physical and is worse: a 400 kN deck node would weigh 41 t against a
+    /// truss node's 20 kg, and a mass ratio of two thousand to one turns any
+    /// collapse into a slingshot, because the heavy node hands its momentum to
+    /// a light one. The force is bounded instead by `load_floor`, which is the
+    /// honest statement: a load on a deck that has fallen away is a load on
+    /// nothing.
     fn apply_load(&mut self) {
+        let slab = 12.0 * 2.4 * 0.25 * 2400.0;
+        let slab_share = slab / self.scene.deck_nodes.len() as f64;
         for n in &mut self.model.external {
             *n = Vector3::zeros();
         }
-        for &n in &self.deck {
+        self.model.extra_mass.fill(0.0);
+        for &n in &self.scene.deck_nodes {
             self.model.external[n] = Vector3::new(0.0, -self.load, 0.0);
+            self.model.extra_mass[n] = slab_share;
+        }
+        if self.car_on && !self.car.gone(self.scene.span) {
+            let w = self.car.weight();
+            for l in self.car.loads(&self.scene) {
+                self.model.external[l.node].y -= w * l.share;
+            }
         }
     }
 }
@@ -235,17 +444,17 @@ mod tests {
     #[test]
     fn arrays_stay_consistent_after_a_break() {
         let mut g = Game::new();
+        g.set_car_on(false);
         // Far past anything the bridge carries: members fold and joints fail.
-        // With the cross-frame diagonals in, the truss is stiff enough that
-        // 4000 kN/node no longer tears it, so this goes well past that.
         g.set_load_kn(40000.0);
+        g.set_pause_on_break(false);
         for _ in 0..400 {
             g.step(5);
             if g.broken_count() > 0 {
                 break;
             }
         }
-        assert!(g.broken_count() > 0, "no joint broke under 4000 kN/node");
+        assert!(g.broken_count() > 0, "no joint broke under 40000 kN/node");
         let n = g.node_count();
         assert_eq!(g.positions().len(), 3 * n);
         assert_eq!(g.fixed_flags().len(), n);
@@ -253,8 +462,11 @@ mod tests {
         assert_eq!(edges.len(), 2 * g.edge_count());
         assert!(edges.iter().all(|&i| (i as usize) < n));
         assert_eq!(g.forces().len(), g.edge_count());
+        assert_eq!(g.yielded_flags().len(), g.edge_count());
         assert_eq!(g.broken_points().len(), 3 * g.broken_count());
         assert!(g.broken_json().starts_with('['));
+        assert_eq!(g.deck_surface().len() % 9, 0);
+        assert_eq!(g.deck_heights().len(), g.scene.deck_x.len());
     }
 
     #[test]
@@ -267,6 +479,44 @@ mod tests {
         assert_eq!(g.steps(), 0);
         assert_eq!(g.time(), 0.0);
         assert_eq!(g.broken_count(), 0);
-        assert_eq!(g.load_kn(), 5.0);
+        assert_eq!(g.load_kn(), 0.0);
+    }
+
+    #[test]
+    fn the_run_stops_at_the_first_break() {
+        let mut g = Game::new();
+        g.set_car_on(false);
+        g.set_load_kn(40000.0);
+        assert!(g.pause_on_break());
+        let mut steps = 0;
+        for _ in 0..400 {
+            steps += g.step(5);
+            if g.paused_by_break() {
+                break;
+            }
+        }
+        assert!(steps > 0, "the run must have taken steps");
+        assert!(g.paused_by_break(), "the run must stop for the break");
+        assert_eq!(g.broken_count(), 1, "it must stop at the first one");
+        // And it stays stopped until it is told to carry on.
+        assert_eq!(g.step(5), 0);
+        g.resume();
+        assert!(g.step(5) > 0);
+    }
+
+    #[test]
+    fn the_car_crosses_and_its_load_moves() {
+        let mut g = Game::new();
+        g.set_car_speed(30.0);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..400 {
+            g.step(5);
+            let loaded: Vec<usize> = (0..g.node_count())
+                .filter(|&i| g.model.external[i].y < -1.0)
+                .collect();
+            seen.extend(loaded);
+        }
+        assert!(seen.len() > 4, "the load must move across the deck");
+        assert!(g.car.x > 0.0, "the car must have driven in");
     }
 }

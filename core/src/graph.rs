@@ -17,12 +17,45 @@ pub struct Section {
     pub area: f64,
     pub e: f64,
     pub density: f64,
+    /// Yield strength in Pa. Infinite means the member never fails by force,
+    /// which is what a section built with `new` does: it is a stiffness, not a
+    /// real profile.
+    pub fy: f64,
+    /// Second moment of area about the weak axis, in m^4. Zero means the
+    /// member cannot buckle, only yield.
+    pub inertia: f64,
 }
 
 impl Section {
+    /// A section with stiffness and mass but no strength: it never fails.
     pub fn new(area: f64, e: f64, density: f64) -> Self {
-        Self { area, e, density }
+        Self {
+            area,
+            e,
+            density,
+            fy: f64::INFINITY,
+            inertia: 0.0,
+        }
     }
+
+    /// A square hollow section of `area` m^2 with an 8 mm wall, in S355 steel.
+    /// The wall thickness is what turns an area into a profile: the side
+    /// length follows from the area, and the second moment from the side and
+    /// the wall.
+    pub fn steel(area: f64) -> Self {
+        const WALL: f64 = 0.008;
+        let side = (area + 4.0 * WALL * WALL) / (4.0 * WALL);
+        let inner = (side - 2.0 * WALL).max(1e-6);
+        let inertia = (side.powi(4) - inner.powi(4)) / 12.0;
+        Self {
+            area,
+            e: 2.1e11,
+            density: 7850.0,
+            fy: 355.0e6,
+            inertia,
+        }
+    }
+
     /// Axial rigidity EA.
     pub fn ea(&self) -> f64 {
         self.e * self.area
@@ -30,6 +63,21 @@ impl Section {
     /// Mass per unit length.
     pub fn mass_per_len(&self) -> f64 {
         self.density * self.area
+    }
+    /// Force at which the member yields in tension, in newtons.
+    pub fn tension_capacity(&self) -> f64 {
+        self.fy * self.area
+    }
+    /// Force at which the member gives way in compression: yield, or Euler
+    /// buckling over `l0`, whichever comes first. A long member buckles well
+    /// below its yield load, which is how a real truss fails.
+    pub fn compression_capacity(&self, l0: f64) -> f64 {
+        let yield_load = self.fy * self.area;
+        if self.inertia <= 0.0 || l0 <= 0.0 {
+            return yield_load;
+        }
+        let euler = std::f64::consts::PI.powi(2) * self.e * self.inertia / (l0 * l0);
+        euler.min(yield_load)
     }
 }
 

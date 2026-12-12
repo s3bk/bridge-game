@@ -25,16 +25,23 @@ browser.
   energy ledger. Each connected piece of the structure is assembled and solved
   as its own block, so a bridge that has broken into dozens of pieces costs the
   sum of the pieces squared, not the whole node count squared.
-- **`scene.rs`** a demo two-span Warren truss bridge, 20 nodes, 57 members,
-  with a diagonal in every cross-frame so the square section cannot shear.
+- **`scene.rs`** a demo single-span through-truss bridge: 28 nodes, 83 members,
+  12 m span, 1.8 m deep, 2.4 m wide, with a diagonal in every cross-frame so
+  the square section cannot shear, and a deck line the car can drive on.
+- **`car.rs`** the car: a moving load, not a rigid body. Its weight is split
+  bilinearly between the deck stations it straddles, so it travels across the
+  structure the way a wheel load does. It rides the deck, so it goes down when
+  the deck sags and falls when the deck is gone.
 
 `web/` is `bridge-web`, the browser shell:
 
-- **`src/lib.rs`** a `Game` object for JS: owns the model and the solver, steps
-  them, and exposes positions, member end points, axial forces, fixed flags and
-  the broken joints as flat arrays.
-- **`index.html`** the page: WebGL2, members coloured by axial force, mouse
-  orbit and zoom, a load slider and the run's numbers.
+- **`src/lib.rs`** a `Game` object for JS: owns the model, the solver and the
+  car, steps them, and exposes positions, member end points, axial forces,
+  yielded flags, fixed flags, the deck surface, the car box and the broken
+  joints as flat arrays.
+- **`index.html`** the page: WebGL2, members coloured by axial force, a shaded
+  deck slab and car, mouse orbit and zoom, a load slider, a car speed slider,
+  and the run's numbers.
 - **`build.sh`** the wasm build and the `wasm-bindgen` step.
 
 ## Joints: the minimum angle is a failure rule
@@ -77,6 +84,71 @@ joint is conserved too, because the bar force is along the member. Contacts
 (deck on ground, debris on deck) are where a real impulse solver is needed, and
 that is not written yet.
 
+## How a bridge fails, and why it used to explode
+
+A member has a capacity: `Section::steel` gives it a yield force in tension and
+an Euler buckling force in compression, whichever is lower
+(`Section::tension_capacity`, `Section::compression_capacity`). Past its
+capacity a member carries no more than that, and the work done beyond it is
+dissipated instead of stored, which is what steel does. Two things follow:
+
+- **The force is bounded.** A member at capacity cannot hand a light node an
+  unbounded force, so a failure sheds load into the neighbours instead of
+  flinging a piece.
+- **The stored energy is bounded.** A member at capacity holds the elastic
+  energy at capacity and no more. Before this, a member held the energy of
+  whatever strain it had reached, and the moment its joint failed that energy
+  went into a node of a few kilograms: that is what threw pieces across the
+  scene. A bridge does not do that. It sags, sheds members and drops.
+
+Two more things were needed for the same reason:
+
+- **A load on a fallen deck is a load on nothing.** `Model::load_floor` fades a
+  point load out below a height, over `load_taper` metres with a smoothstep, so
+  a truck does not follow the deck into the abyss. A constant force on a
+  falling node does work forever, and that alone launches the debris. The
+  taper's derivative goes into the tangent, or Newton overshoots the fade.
+- **A torn member is stress-free.** `Model::detach` resets the member's rest
+  length to the length it has at the moment it comes off the joint. It was
+  holding strain energy that went into the fracture; keeping the old rest
+  length made it snap back to a length it no longer had any reason to hold.
+
+Measured with `cargo run --release --example collapse -- <load_kn>`, which
+prints the fastest node per frame: at 400 kN per deck node (the top of the
+page's slider) the span sags 2 m, the first joint fails at 0.2 s, and the
+fastest node over the whole run is 44.8 m/s, at the instant of that failure.
+After the break the debris falls at 10 to 12 m/s, which is free fall from the
+deck height. Before these changes the same run reached 148 m/s and the pieces
+left the scene.
+
+The 44.8 m/s spike is the stored strain energy of a bridge loaded to three
+times its capacity being released when the joint gives, and it is what a
+member snapping back does. It is bounded now, because the member's force and
+its stored energy are both capped at its capacity; it used to be unbounded.
+
+`cargo run --release --example capacity` sweeps the load and shows where the
+demo bridge gives way: it carries 200 kN per deck node with 12.7 cm of sag and
+fails at 400 kN, which is why the page's slider stops there. A 30 t lorry on
+the deck is 15 kN per node, a real fraction of that.
+
+## The car
+
+`Car` is a moving load, not a rigid body: its weight is split bilinearly
+between the two deck stations it straddles and the two deck lines, so eight
+nodes carry it and the total is its weight however it is positioned. It drives
+in from before the span, crosses, and the next one comes along. It rides the
+deck, so it goes down with the sag and falls when the deck drops away under it
+(`Car::settle`). It is a 30 t lorry: a 2 t car is one percent of what this
+bridge carries and would not bend the deck at all.
+
+## Stopping at the first failure
+
+`Game::set_pause_on_break` (on by default) stops the run the moment a joint
+fails, so the failure can be looked at instead of scrolling past:
+`Game::step` returns how many steps it actually took, `Game::paused_by_break`
+says why it stopped, and `Game::resume` carries on. The page shows it as
+"resume" on the play button and logs the joint that failed.
+
 ## Run it
 
 ```
@@ -84,7 +156,9 @@ cargo test
 cargo run --example demo
 cargo run --example snap
 cargo run --example joints
-cargo run --release --example bench -- 20000   # load in kN per deck node
+cargo run --release --example capacity
+cargo run --release --example collapse -- 400
+cargo run --release --example bench -- 2000   # load in kN per deck node
 ```
 
 ## In the browser
@@ -102,18 +176,19 @@ python3 -m http.server 8099 --directory web
 ```
 
 `index.html` draws it with WebGL2 directly: members coloured by axial force
-(blue tension, red compression), supports amber, free joints pale, failed
-joints orange, a ground grid, orbit and zoom on the mouse. The HUD shows sim
-time, steps, node and member counts, the largest sag, the broken-joint count,
-the worst one-step energy gain and the minimum angle; the slider sets the load
-per deck node and the log lists the joints that failed. `web/pkg` is build
-output and is not in the repo, so run `build.sh` first.
+(blue tension, red compression, orange at capacity), a shaded deck slab and the
+car, supports amber, free joints pale, failed joints orange, a ground grid,
+orbit and zoom on the mouse. The HUD shows sim time, steps, node and member
+counts, the largest sag, the broken-joint count, the worst one-step energy gain
+and the minimum angle; the sliders set the load per deck node and the car's
+speed, and the log lists the joints that failed. `web/pkg` is build output and
+is not in the repo, so run `build.sh` first.
 
-Checked in Chrome: the demo bridge settles to 0.0002 m of sag under 5 kN per
-deck node with no joint broken and a worst gain of 1.6e-11 J; at 12 MN per
-node (the slider's top end) the joints fail one after another (each between
-28.4 and 30.0 deg), the bridge breaks into pieces and the pieces fall, with the
-energy ledger still showing no gain.
+Checked in Chrome: the demo bridge settles to 0.0029 m of sag under its own
+weight plus the lorry with no joint broken and no energy gained; at 400 kN per
+deck node (the top of the slider) the first joint fails at 29.7 deg, the run
+stops there, and carrying on shows the span sag 2.1 m and drop, with the energy
+ledger still showing no gain.
 
 ### Why a falling bridge used to crawl
 
@@ -165,8 +240,9 @@ the ledger stays at zero gain.
 - The angle spring (the alternative to breaking) is a penalty, not a Lagrange
   multiplier. It is stiff (1e7 N/rad by default) and it can be violated by a
   small amount under load. A proper constraint solver would make it exact.
-- No contacts, no friction, no plasticity, no member fracture yet. A broken
-  joint is a joint that came apart, not a member that tore.
+- No contacts, no friction, no member fracture yet. A broken joint is a joint
+  that came apart, not a member that tore, and the debris falls through the
+  ground rather than landing on it.
 - No rotational DOFs: ball joints only, as asked. Bending stiffness needs a
   frame element with nodal rotations, which is the next element to add.
 - The mass matrix is lumped. Consistent mass would be more accurate at the same

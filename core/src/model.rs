@@ -42,6 +42,20 @@ pub struct Model {
     pub joint_break: bool,
     /// Joints that have failed, oldest first.
     pub broken: Vec<Break>,
+    /// Loads act only while the node they sit on is above this height. A load
+    /// on a deck that has fallen away is a load on nothing: a truck does not
+    /// follow the deck into the abyss. Without this a constant force on a
+    /// falling node pumps in unbounded energy (force times distance, forever),
+    /// which is what flung the pieces of a collapsed bridge across the scene.
+    /// `f64::NEG_INFINITY` means the load always acts.
+    pub load_floor: f64,
+    /// Height over which a load fades out below `load_floor`, so the force
+    /// stays continuous and Newton does not chatter across a step.
+    pub load_taper: f64,
+    /// Extra mass per node, in kg, on top of what the members weigh. A deck
+    /// slab is mass with no member to carry it, and it is most of what a road
+    /// bridge weighs.
+    pub extra_mass: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +65,10 @@ pub struct EdgeData {
     pub l0: f64,
     pub ea: f64,
     pub mass_per_len: f64,
+    /// Axial force the member can carry before it gives way. A member past it
+    /// keeps carrying the capacity and no more, so a failure releases a
+    /// bounded amount of energy instead of flinging the piece.
+    pub caps: fem::Caps,
 }
 
 #[derive(Clone, Debug)]
@@ -141,15 +159,23 @@ impl Model {
         let edges: Vec<EdgeData> = g
             .edges
             .iter()
-            .map(|e| EdgeData {
-                a: e.a,
-                b: e.b,
-                l0: g.rest_length(e),
-                ea: e.section.ea(),
-                mass_per_len: e.section.mass_per_len(),
+            .map(|e| {
+                let l0 = g.rest_length(e);
+                EdgeData {
+                    a: e.a,
+                    b: e.b,
+                    l0,
+                    ea: e.section.ea(),
+                    mass_per_len: e.section.mass_per_len(),
+                    caps: fem::Caps {
+                        tension: e.section.tension_capacity(),
+                        compression: e.section.compression_capacity(l0),
+                    },
+                }
             })
             .collect();
         let angles = angles_from_edges(nodes.len(), &edges);
+        let extra_mass = vec![0.0; nodes.len()];
         Self {
             nodes,
             edges,
@@ -161,7 +187,34 @@ impl Model {
             min_angle: g.min_angle,
             broken: Vec::new(),
             joint_break: true,
+            load_floor: f64::NEG_INFINITY,
+            load_taper: 0.5,
+            extra_mass,
         }
+    }
+
+    /// The point load actually acting on node `i` at position `y`, and its
+    /// derivative with respect to `y`.
+    ///
+    /// Below `load_floor` the load fades out over `load_taper` metres, so a
+    /// deck that has fallen away carries nothing and a truck does not follow
+    /// it down. The taper keeps the force continuous, and the derivative goes
+    /// into the tangent: a load that switches off in one step is a jump the
+    /// Newton solve cannot follow, and a load that fades without its tangent
+    /// term is a nonlinearity the solve keeps overshooting.
+    pub fn load_at(&self, i: usize, y: f64) -> (Vector3<f64>, Vector3<f64>) {
+        let f = self.external[i];
+        if f == Vector3::zeros() || self.load_floor == f64::NEG_INFINITY {
+            return (f, Vector3::zeros());
+        }
+        if y >= self.load_floor {
+            return (f, Vector3::zeros());
+        }
+        let t = ((y - (self.load_floor - self.load_taper)) / self.load_taper).clamp(0.0, 1.0);
+        // Smoothstep, so the derivative is continuous at both ends too.
+        let s = t * t * (3.0 - 2.0 * t);
+        let ds = 6.0 * t * (1.0 - t) / self.load_taper;
+        (f * s, f * ds)
     }
 
     /// Break every joint whose angle has folded below the minimum.
@@ -233,6 +286,14 @@ impl Model {
     /// Move one end of `edge` off `node` onto a fresh node at the same place.
     /// The new node is never fixed: a member that tore out of a support is
     /// free at that end.
+    ///
+    /// The member is left stress-free: its rest length becomes the length it
+    /// has right now. A member torn out of a joint is a free bar with nothing
+    /// pulling on it, and the strain energy it was holding went into the
+    /// fracture. Keeping the old rest length instead is what made a break
+    /// explosive: the bar snapped back to a length it no longer had any reason
+    /// to hold, and flung itself and its neighbours across the scene. Losing
+    /// that energy is dissipation, which the ledger allows; gaining it is not.
     fn detach(&mut self, node: usize, edge: usize) -> usize {
         let pos = self.nodes[node].pos;
         let vel = self.nodes[node].vel;
@@ -243,11 +304,14 @@ impl Model {
             fixed: false,
         });
         self.external.push(Vector3::zeros());
+        self.extra_mass.push(0.0);
         if self.edges[edge].a == node {
             self.edges[edge].a = new;
         } else {
             self.edges[edge].b = new;
         }
+        let e = &mut self.edges[edge];
+        e.l0 = (self.nodes[e.b].pos - self.nodes[e.a].pos).norm().max(1e-6);
         new
     }
 
@@ -303,7 +367,9 @@ impl Model {
         }
         // A node with no member still needs a mass, or the solve divides by zero.
         for i in 0..self.nodes.len() {
+            let extra = self.extra_mass.get(i).copied().unwrap_or(0.0);
             for c in 0..3 {
+                m[dof(i, c)] += extra;
                 if m[dof(i, c)] < 1e-9 {
                     m[dof(i, c)] = 1e-6;
                 }
@@ -323,7 +389,7 @@ impl Model {
         for e in &self.edges {
             let pa = Vector3::new(x[dof(e.a, 0)], x[dof(e.a, 1)], x[dof(e.a, 2)]);
             let pb = Vector3::new(x[dof(e.b, 0)], x[dof(e.b, 1)], x[dof(e.b, 2)]);
-            let Some(ev) = fem::bar(&pa, &pb, e.l0, e.ea) else {
+            let Some(ev) = fem::bar(&pa, &pb, e.l0, e.ea, e.caps) else {
                 continue;
             };
             for c in 0..3 {
@@ -375,9 +441,13 @@ impl Model {
         // External: gravity plus any point load.
         let m = self.mass();
         for i in 0..self.nodes.len() {
+            let (load, dload) = self.load_at(i, x[dof(i, 1)]);
             for c in 0..3 {
-                f[dof(i, c)] -= m[dof(i, c)] * self.gravity[c] + self.external[i][c];
+                f[dof(i, c)] -= m[dof(i, c)] * self.gravity[c] + load[c];
             }
+            // The load fades with height, so it contributes to the tangent.
+            // R = f_int - load, so dR/dy = -dload/dy.
+            k[(dof(i, 1), dof(i, 1))] -= dload.y;
         }
 
         (f, k)
@@ -389,7 +459,7 @@ impl Model {
         for ed in &self.edges {
             let pa = Vector3::new(x[dof(ed.a, 0)], x[dof(ed.a, 1)], x[dof(ed.a, 2)]);
             let pb = Vector3::new(x[dof(ed.b, 0)], x[dof(ed.b, 1)], x[dof(ed.b, 2)]);
-            if let Some(ev) = fem::bar(&pa, &pb, ed.l0, ed.ea) {
+            if let Some(ev) = fem::bar(&pa, &pb, ed.l0, ed.ea, ed.caps) {
                 e += ev.energy;
             }
         }
@@ -570,7 +640,7 @@ impl Model {
             let (la, lb) = (local(e.a), local(e.b));
             let pa = Vector3::new(x[dof(e.a, 0)], x[dof(e.a, 1)], x[dof(e.a, 2)]);
             let pb = Vector3::new(x[dof(e.b, 0)], x[dof(e.b, 1)], x[dof(e.b, 2)]);
-            let Some(ev) = fem::bar(&pa, &pb, e.l0, e.ea) else {
+            let Some(ev) = fem::bar(&pa, &pb, e.l0, e.ea, e.caps) else {
                 continue;
             };
             for c in 0..3 {
@@ -623,9 +693,11 @@ impl Model {
         }
 
         for (li, &nd) in block.nodes.iter().enumerate() {
+            let (load, dload) = self.load_at(nd, x[dof(nd, 1)]);
             for c in 0..3 {
-                f[3 * li + c] -= mass[dof(nd, c)] * self.gravity[c] + self.external[nd][c];
+                f[3 * li + c] -= mass[dof(nd, c)] * self.gravity[c] + load[c];
             }
+            k[(3 * li + 1, 3 * li + 1)] -= dload.y;
         }
 
         (f, k)

@@ -21,6 +21,15 @@ fn main() {
 
     let sc = scene::demo_bridge();
     let mut model = Model::from_graph(&sc.graph, 1e7);
+    // The same setup the page uses: a deck slab, and loads that fade out
+    // below the deck so a collapsed span is not pumped full of energy by its
+    // own traffic.
+    model.load_floor = -0.5;
+    model.load_taper = 0.5;
+    let slab = 12.0 * 2.4 * 0.25 * 2400.0;
+    for &n in &sc.deck_nodes {
+        model.extra_mass[n] = slab / sc.deck_nodes.len() as f64;
+    }
     let mut solver = Solver::new(1e-3, -0.05);
     solver.rayleigh_stiffness = 1e-4;
     for &n in &sc.deck_nodes {

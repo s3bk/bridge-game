@@ -8,7 +8,7 @@
   html, body { margin: 0; height: 100%; background: #0e1116; color: #d8dee9;
                font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
   #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
-  #hud { position: fixed; top: 12px; left: 12px; padding: 12px 14px; width: 268px;
+  #hud { position: fixed; top: 12px; left: 12px; padding: 12px 14px; width: 286px;
          background: rgba(18,22,29,.88); border: 1px solid #2a3240; border-radius: 8px;
          backdrop-filter: blur(6px); }
   #hud h1 { margin: 0 0 8px; font-size: 13px; letter-spacing: .08em; text-transform: uppercase;
@@ -17,7 +17,8 @@
   .row span:last-child { color: #e8eef7; }
   .warn { color: #ff8a80; }
   .ok { color: #9ccc65; }
-  input[type=range] { width: 100%; margin: 8px 0 4px; accent-color: #4f9cf9; }
+  .sep { border-top: 1px solid #232c38; margin: 9px 0 7px; }
+  input[type=range] { width: 100%; margin: 6px 0 2px; accent-color: #4f9cf9; }
   button { background: #1d2531; color: #d8dee9; border: 1px solid #33404f; border-radius: 5px;
            padding: 5px 9px; font: inherit; cursor: pointer; }
   button:hover { background: #26303e; }
@@ -43,17 +44,27 @@
   <div class="row"><span>energy gain</span><span id="s-energy">-</span></div>
   <div class="row"><span>min angle</span><span id="s-angle">30&deg;</span></div>
 
-  <input id="load" type="range" min="0" max="20000" step="5" value="5">
-  <div class="row"><span>deck load</span><span id="s-load">5 kN / node</span></div>
+  <div class="sep"></div>
+  <input id="load" type="range" min="0" max="400" step="1" value="0">
+  <div class="row"><span>deck load</span><span id="s-load">0 kN / node</span></div>
+
+  <div class="sep"></div>
+  <div class="row"><span>car</span><span id="s-car">on the road</span></div>
+  <input id="speed" type="range" min="0" max="120" step="1" value="14">
+  <div class="row"><span>speed</span><span id="s-speed">14 km/h</span></div>
 
   <div id="buttons">
     <button id="b-play" class="on">pause</button>
     <button id="b-step">step</button>
     <button id="b-reset">reset</button>
+    <button id="b-car" class="on">car</button>
+  </div>
+  <div id="buttons2" style="display:flex;gap:6px;margin-top:6px">
+    <button id="b-pause-break" class="on">stop at first break</button>
   </div>
   <div id="log"></div>
 </div>
-<div id="hint">drag to orbit &middot; wheel to zoom &middot; blue tension, red compression</div>
+<div id="hint">drag to orbit &middot; wheel to zoom &middot; blue tension, red compression, orange at capacity</div>
 <div id="err"></div>
 
 <script type="module">
@@ -108,6 +119,23 @@ const thickFS = `#version 300 es
 precision highp float;
 in vec3 v_col; out vec4 o;
 void main() { o = vec4(v_col, 1.0); }`;
+
+// Flat-shaded triangles with a fixed light, for the deck slab and the car.
+const solidVS = `#version 300 es
+in vec3 a_pos; in vec3 a_nrm; in vec3 a_col;
+uniform mat4 u_vp;
+out vec3 v_col;
+void main() {
+  vec3 n = normalize(a_nrm);
+  float l = 0.45 + 0.55 * abs(dot(n, normalize(vec3(0.4, 0.85, 0.3))));
+  v_col = a_col * l;
+  gl_Position = u_vp * vec4(a_pos, 1.0);
+}`;
+const solidFS = `#version 300 es
+precision highp float;
+in vec3 v_col; out vec4 o;
+void main() { o = vec4(v_col, 1.0); }`;
+
 const pointVS = `#version 300 es
 in vec3 a_pos; in vec3 a_col; in float a_size;
 uniform mat4 u_vp;
@@ -140,6 +168,7 @@ function program(vs, fs) {
 
 const lineProg = program(lineVS, lineFS);
 const thickProg = program(thickVS, thickFS);
+const solidProg = program(solidVS, solidFS);
 const pointProg = program(pointVS, pointFS);
 const lineLoc = {
   pos: gl.getAttribLocation(lineProg, 'a_pos'),
@@ -155,6 +184,12 @@ const thickLoc = {
   res: gl.getUniformLocation(thickProg, 'u_res'),
   width: gl.getUniformLocation(thickProg, 'u_width'),
 };
+const solidLoc = {
+  pos: gl.getAttribLocation(solidProg, 'a_pos'),
+  nrm: gl.getAttribLocation(solidProg, 'a_nrm'),
+  col: gl.getAttribLocation(solidProg, 'a_col'),
+  vp: gl.getUniformLocation(solidProg, 'u_vp'),
+};
 const pointLoc = {
   pos: gl.getAttribLocation(pointProg, 'a_pos'),
   col: gl.getAttribLocation(pointProg, 'a_col'),
@@ -165,6 +200,7 @@ const pointLoc = {
 const lineBuf = gl.createBuffer();
 const pointBuf = gl.createBuffer();
 const gridBuf = gl.createBuffer();
+const solidBuf = gl.createBuffer();
 
 // ---------------------------------------------------------------- math
 function perspective(fovy, aspect, near, far) {
@@ -203,7 +239,7 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 
 // ---------------------------------------------------------------- camera
-const cam = { yaw: -0.62, pitch: 0.26, dist: 11, target: [3, 0.7, 0] };
+const cam = { yaw: -0.72, pitch: 0.22, dist: 15, target: [6, 0.6, 0] };
 let dragging = false, lastX = 0, lastY = 0;
 canvas.addEventListener('pointerdown', (e) => {
   dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId);
@@ -219,7 +255,7 @@ canvas.addEventListener('pointermove', (e) => {
 });
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  cam.dist = Math.max(4, Math.min(60, cam.dist * Math.exp(e.deltaY * 0.0012)));
+  cam.dist = Math.max(4, Math.min(80, cam.dist * Math.exp(e.deltaY * 0.0012)));
 }, { passive: false });
 
 function viewProj() {
@@ -240,7 +276,9 @@ function buildGrid() {
   for (let i = -n; i <= n; i++) {
     const t = i * step;
     const major = i % 6 === 0;
-    const c = major ? [0.11, 0.14, 0.19] : [0.07, 0.09, 0.12];
+    // Dim on purpose: the grid is a floor reference, and members have to read
+    // against it.
+    const c = major ? [0.085, 0.105, 0.135] : [0.055, 0.068, 0.088];
     v.push(-n * step, 0, t, ...c, n * step, 0, t, ...c);
     v.push(t, 0, -n * step, ...c, t, 0, n * step, ...c);
   }
@@ -255,10 +293,31 @@ let lastLogCount = 0;
 
 const el = (id) => document.getElementById(id);
 
-function forceColor(f, maxAbs) {
+function forceColor(f, maxAbs, atCapacity) {
+  if (atCapacity) return [1.0, 0.62, 0.16];                          // at capacity
   const t = Math.min(1, Math.abs(f) / (maxAbs || 1));
   if (f >= 0) return [0.35 + 0.25 * t, 0.55 + 0.25 * t, 0.95];      // tension: blue
   return [0.95, 0.55 - 0.25 * t, 0.35 - 0.15 * t];                   // compression: red
+}
+
+// A box as 12 triangles, each with its own normal, so it shades flat.
+function pushBox(out, cx, cy, cz, hx, hy, hz, col) {
+  const faces = [
+    // normal, four corners (as signs of the half extents)
+    [[0, 0, 1], [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]]],
+    [[0, 0, -1], [[1, -1, -1], [-1, -1, -1], [-1, 1, -1], [1, 1, -1]]],
+    [[1, 0, 0], [[1, -1, 1], [1, -1, -1], [1, 1, -1], [1, 1, 1]]],
+    [[-1, 0, 0], [[-1, -1, -1], [-1, -1, 1], [-1, 1, 1], [-1, 1, -1]]],
+    [[0, 1, 0], [[-1, 1, 1], [1, 1, 1], [1, 1, -1], [-1, 1, -1]]],
+    [[0, -1, 0], [[-1, -1, -1], [1, -1, -1], [1, -1, 1], [-1, -1, 1]]],
+  ];
+  const p = (s) => [cx + s[0] * hx, cy + s[1] * hy, cz + s[2] * hz];
+  for (const [n, corners] of faces) {
+    const q = corners.map(p);
+    for (const tri of [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]) {
+      for (const v of tri) out.push(v[0], v[1], v[2], n[0], n[1], n[2], col[0], col[1], col[2]);
+    }
+  }
 }
 
 function draw() {
@@ -288,17 +347,52 @@ function draw() {
   const pos = game.positions();
   const edges = game.edges();
   const forces = game.forces();
+  const yielded = game.yielded_flags();
   const fixed = game.fixed_flags();
   const maxAbs = forces.reduce((m, f) => Math.max(m, Math.abs(f)), 1);
 
+  // The deck slab, then the car: solid, so they read as a road and a vehicle
+  // rather than as more members.
+  const solid = [];
+  const deck = game.deck_surface();
+  for (let i = 0; i < deck.length; i += 9) {
+    const a = [deck[i], deck[i + 1], deck[i + 2]];
+    const b = [deck[i + 3], deck[i + 4], deck[i + 5]];
+    const c = [deck[i + 6], deck[i + 7], deck[i + 8]];
+    const n = norm(cross(sub(b, a), sub(c, a)));
+    const col = [0.30, 0.33, 0.38];
+    for (const v of [a, b, c]) solid.push(v[0], v[1], v[2], n[0], n[1], n[2], ...col);
+  }
+  const car = game.car_box();
+  if (car.length >= 7) {
+    const airborne = car[6] > 0.5;
+    const col = airborne ? [0.85, 0.35, 0.25] : [0.72, 0.78, 0.86];
+    pushBox(solid, car[0], car[1], car[2], car[3], car[4], car[5], col);
+  }
+  if (solid.length) {
+    const sv = new Float32Array(solid);
+    gl.useProgram(solidProg);
+    gl.uniformMatrix4fv(solidLoc.vp, false, vp);
+    gl.bindBuffer(gl.ARRAY_BUFFER, solidBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, sv, gl.DYNAMIC_DRAW);
+    const stride = 36;
+    gl.enableVertexAttribArray(solidLoc.pos);
+    gl.vertexAttribPointer(solidLoc.pos, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(solidLoc.nrm);
+    gl.vertexAttribPointer(solidLoc.nrm, 3, gl.FLOAT, false, stride, 12);
+    gl.enableVertexAttribArray(solidLoc.col);
+    gl.vertexAttribPointer(solidLoc.col, 3, gl.FLOAT, false, stride, 24);
+    gl.drawArrays(gl.TRIANGLES, 0, sv.length / 9);
+  }
+
   // members: two triangles per member, expanded to `width` pixels in the
   // vertex shader, so they stay visible against the grid.
-  const width = 3.0 * dpr;
+  const width = 4.0 * dpr;
   const lv = new Float32Array((edges.length / 2) * 6 * 10);
   let o = 0;
   for (let i = 0; i < edges.length / 2; i++) {
     const a = edges[2 * i], b = edges[2 * i + 1];
-    const c = forceColor(forces[i], maxAbs);
+    const c = forceColor(forces[i], maxAbs, yielded[i] > 0);
     const pa = [pos[3 * a], pos[3 * a + 1], pos[3 * a + 2]];
     const pb = [pos[3 * b], pos[3 * b + 1], pos[3 * b + 2]];
     // corner: (end, other end, side)
@@ -330,8 +424,7 @@ function draw() {
   gl.vertexAttribPointer(thickLoc.side, 1, gl.FLOAT, false, stride, 36);
   gl.drawArrays(gl.TRIANGLES, 0, (edges.length / 2) * 6);
 
-  // nodes: supports in amber, free joints in pale grey, broken joints in orange
-  const brokenPts = game.broken_points();
+  // nodes: supports in amber, free joints in pale grey
   const n = pos.length / 3;
   const pv = new Float32Array(n * 7);
   for (let i = 0; i < n; i++) {
@@ -353,6 +446,7 @@ function draw() {
   gl.drawArrays(gl.POINTS, 0, n);
 
   // broken joints, drawn as bigger orange points
+  const brokenPts = game.broken_points();
   if (brokenPts.length) {
     const bv = new Float32Array((brokenPts.length / 3) * 7);
     for (let i = 0; i < brokenPts.length / 3; i++) {
@@ -388,6 +482,12 @@ function updateHud() {
   el('s-energy').className = gain > 0 ? 'warn' : 'ok';
   el('s-angle').textContent = game.min_angle_deg().toFixed(0) + '\u00b0';
 
+  const car = game.car_box();
+  if (car.length < 7) el('s-car').textContent = 'off the road';
+  else if (car[6] > 0.5) el('s-car').textContent = 'falling';
+  else el('s-car').textContent = 'on the deck';
+  el('s-car').className = car.length >= 7 && car[6] > 0.5 ? 'warn' : '';
+
   const log = el('log');
   if (broken !== lastLogCount) {
     lastLogCount = broken;
@@ -412,6 +512,12 @@ function frame() {
     // instead of slowing the simulation down.
     if (ms > 12 && stepsPerFrame > 1) stepsPerFrame = Math.max(1, Math.floor(stepsPerFrame / 2));
     else if (ms < 4 && stepsPerFrame < 20) stepsPerFrame = Math.min(20, stepsPerFrame + 1);
+    // The run stopped itself at the first break: show it as paused.
+    if (game.paused_by_break() && playing) {
+      playing = false;
+      el('b-play').textContent = 'resume';
+      el('b-play').classList.remove('on');
+    }
   }
   draw();
   updateHud();
@@ -421,29 +527,65 @@ function frame() {
 // ---------------------------------------------------------------- controls
 el('load').addEventListener('input', (e) => {
   const kn = parseFloat(e.target.value);
-  el('s-load').textContent = kn >= 1000 ? (kn / 1000).toFixed(1) + ' MN / node' : kn.toFixed(0) + ' kN / node';
+  el('s-load').textContent = kn.toFixed(0) + ' kN / node';
   if (game) game.set_load_kn(kn);
 });
+el('speed').addEventListener('input', (e) => {
+  const kmh = parseFloat(e.target.value);
+  el('s-speed').textContent = kmh.toFixed(0) + ' km/h';
+  if (game) game.set_car_speed(kmh);
+});
 el('b-play').addEventListener('click', () => {
+  if (game && game.paused_by_break()) {
+    game.resume();
+    playing = true;
+    el('b-play').textContent = 'pause';
+    el('b-play').classList.add('on');
+    return;
+  }
   playing = !playing;
   el('b-play').textContent = playing ? 'pause' : 'play';
   el('b-play').classList.toggle('on', playing);
 });
-el('b-step').addEventListener('click', () => { if (game) { game.step(20); updateHud(); draw(); } });
+el('b-step').addEventListener('click', () => {
+  if (!game) return;
+  if (game.paused_by_break()) game.resume();
+  game.step(20);
+  updateHud();
+  draw();
+});
 el('b-reset').addEventListener('click', () => {
   if (!game) return;
   game.reset();
   lastLogCount = 0;
   el('log').innerHTML = '';
+  playing = true;
+  el('b-play').textContent = 'pause';
+  el('b-play').classList.add('on');
   updateHud();
+});
+el('b-car').addEventListener('click', () => {
+  if (!game) return;
+  const on = !game.car_on();
+  game.set_car_on(on);
+  el('b-car').classList.toggle('on', on);
+});
+el('b-pause-break').addEventListener('click', () => {
+  if (!game) return;
+  const on = !game.pause_on_break();
+  game.set_pause_on_break(on);
+  el('b-pause-break').classList.toggle('on', on);
 });
 
 // ---------------------------------------------------------------- start
 try {
   await init();
   game = new Game();
+  game.set_car_speed(parseFloat(el('speed').value));
   el('s-size').textContent = game.node_count() + ' / ' + game.edge_count();
   el('s-angle').textContent = game.min_angle_deg().toFixed(0) + '\u00b0';
+  el('s-load').textContent = '0 kN / node';
+  el('s-speed').textContent = parseFloat(el('speed').value).toFixed(0) + ' km/h';
   requestAnimationFrame(frame);
 } catch (e) {
   fail(e);
