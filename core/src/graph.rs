@@ -24,14 +24,25 @@ pub struct Section {
     /// Second moment of area about the weak axis, in m^4. Zero means the
     /// member cannot buckle, only yield.
     pub inertia: f64,
-    /// Strain at which the member tears, as a fraction. Real S355 reaches its
-    /// yield strain at 0.17% and fractures at 20-22% over its gauge length
-    /// (EN 10025-2, A5 >= 22% for t <= 16 mm), but a truss member does not get
-    /// to use that: the connection at its end is what fails first, and a
-    /// welded or bolted gusset has a few millimetres of deformation capacity,
-    /// not tens of centimetres. 2% is 4 cm on a 2 m member, which is what a
-    /// torn connection looks like, and it is what stops a member from being
-    /// dragged metres long while it still pulls at its full capacity.
+    /// Strain at which the member tears, as a fraction.
+    ///
+    /// Real S355: E = 210 GPa, fy = 355 MPa, so it yields at 0.17% strain
+    /// (1.7 mm per metre), reaches its ultimate 470-630 MPa at a uniform
+    /// elongation of 10-15%, and fractures at 20-22% over its gauge length
+    /// (EN 10025-2, A5 >= 22% for t <= 16 mm). Steel itself therefore carries
+    /// a fifth of its length in stretch before it breaks, and in compression
+    /// it has no strain limit at all: it yields at the same 355 MPa and then
+    /// buckles (Euler), which is why `compression_capacity` is a force, not a
+    /// strain.
+    ///
+    /// A truss member never gets to use the steel's 20%: the connection at its
+    /// end fails first, and a welded or bolted gusset has a few millimetres of
+    /// deformation capacity, not tens of centimetres. 0.5% is 5 mm on a 1 m
+    /// member and 1 cm on a 2 m one, which is what a torn gusset looks like.
+    /// It is also what stops a member from being dragged long while it still
+    /// pulls at its full capacity: past yield the axial stiffness falls to 1%
+    /// of EA, so without a tear limit a member at capacity is nearly free to
+    /// stretch and the span hangs on members drawn metres long.
     /// Infinite means the member never tears.
     pub fracture_strain: f64,
 }
@@ -64,7 +75,7 @@ impl Section {
             density: 7850.0,
             fy: 355.0e6,
             inertia,
-            fracture_strain: 0.02,
+            fracture_strain: 0.005,
         }
     }
 

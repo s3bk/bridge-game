@@ -570,6 +570,9 @@ el('b-pause-break').addEventListener('click', () => {
 try {
   await init();
   game = new Game();
+  // For the console: `game.deck_heights()` and friends, so a shape can be
+  // measured instead of guessed at from a screenshot.
+  window.game = game;
   game.set_car_speed(parseFloat(el('speed').value));
   game.set_car_mass_t(parseFloat(el('mass').value));
   el('s-size').textContent = game.node_count() + ' / ' + game.edge_count();

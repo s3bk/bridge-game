@@ -128,8 +128,8 @@ Before these changes the same run reached 148 m/s and the pieces left the
 scene.
 
 `cargo run --release --example capacity` sweeps the load and shows where the
-demo bridge gives way: it carries 100 kN per deck node with 1.4 cm of sag and
-tears a member at 200 kN, which is why the page's slider stops at 400. A 30 t
+demo bridge gives way: it carries 200 kN per deck node with 1.3 cm of sag and
+tears a member at 400 kN, which is why the page's slider stops at 400. A 30 t
 lorry on the deck is 15 kN per node, a real fraction of that.
 
 ## Tearing
@@ -138,14 +138,35 @@ A member that is stretched past its fracture strain tears and carries nothing
 from then on (`Model::tear_members`, `Section::fracture_strain`). The force cap
 alone let a member stretch without limit, so a span could hang on members drawn
 metres long; that is what "members stretched a lot without failing" was. The
-strain is 2%, which is 4 cm on a 2 m member: real S355 reaches its yield strain
-at 0.17% and fractures at 20-22% over its gauge length (EN 10025-2, A5 >= 22%
-for t <= 16 mm), but a truss member does not get to use that, because the
-connection at its end fails first and a welded or bolted gusset has millimetres
-of deformation capacity, not tens of centimetres. Compression does not tear: a
-member in compression buckles, and a buckled member is still there, just
-useless. A torn member is left out of the drawing and does not tie its two ends
-into one body.
+strain is 0.5%, which is 1 cm on a 2 m member: real S355 reaches its yield
+strain at 0.17% (355 MPa over 210 GPa) and fractures at 20-22% over its gauge
+length (EN 10025-2, A5 >= 22% for t <= 16 mm), but a truss member does not get
+to use that, because the connection at its end fails first and a welded or
+bolted gusset has millimetres of deformation capacity, not tens of centimetres.
+Compression does not tear: a member in compression buckles, and a buckled
+member is still there, just useless. A torn member is left out of the drawing
+and does not tie its two ends into one body.
+
+`cargo run --release --example strain -- <load_kn>` prints the worst strain per
+frame, which is how the tear limit was checked: with the limit at 2% a member
+was drawn 2.04 times its length before it tore, and the bridge looked like it
+was made of rubber. It is now 1.005 at the tear.
+
+## Does it spring back?
+
+`cargo run --release --example recover -- <load_kn> <car_t>` settles the deck,
+drives the car across, takes it off again and reports the sag at each stage,
+then does five passes and prints the set left after each. `ring` does the same
+and prints the sag every second after the car has gone.
+
+What they showed, at 140 kN per node and a 60 t lorry: the deck sat 2 cm down
+for good and crept back over ten seconds instead of springing back, because ten
+members had yielded. Past its capacity a member keeps a hundredth of its axial
+stiffness (the tangent has to stay invertible), so it is nearly slack and the
+deck's own weight holds it down. That was not the steel, it was the section: a
+0.003 m^2 chord is a 100 mm SHS, and a 12 m road bridge does not have 100 mm
+chords. At 0.006 m^2 (a 195 mm SHS) nothing yields at 140 kN, the deck springs
+back to within 0.1 mm, and the same five passes leave no set at all.
 
 ## The car
 
@@ -179,6 +200,9 @@ cargo run --example snap
 cargo run --example joints
 cargo run --release --example capacity
 cargo run --release --example collapse -- 400
+cargo run --release --example strain -- 400
+cargo run --release --example recover -- 140 60
+cargo run --release --example ring -- 140 60
 cargo run --release --example bench -- 2000   # load in kN per deck node
 ```
 

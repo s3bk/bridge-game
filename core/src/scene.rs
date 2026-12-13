@@ -43,8 +43,18 @@ pub struct Scene {
 }
 
 /// 30 cm^2 of S355: 1.07 MN of axial capacity, 23.6 kg per metre.
+/// The demo bridge's members: a 200 mm square hollow section with an 8 mm
+/// wall, in S355.
+///
+/// The area is what the bridge carries. At 0.003 m^2 (a 100 mm SHS) the span
+/// was already past capacity at 140 kN per deck node: ten members had yielded,
+/// the deck sat 2 cm down for good, and after a lorry had passed it crept back
+/// over ten seconds instead of springing back, because a yielded member keeps
+/// only a hundredth of its axial stiffness. A 12 m road bridge does not have
+/// 100 mm chords; 0.006 m^2 is a 195 mm SHS, which is what a truss of this
+/// span is built from, and it keeps the slider's normal range elastic.
 pub fn steel() -> Section {
-    Section::steel(0.003)
+    Section::steel(0.006)
 }
 
 pub fn demo_bridge() -> Scene {
