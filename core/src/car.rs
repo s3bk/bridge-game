@@ -36,6 +36,9 @@ pub struct Car {
     pub fall_speed: f64,
     /// True once the deck has dropped away from under the car.
     pub airborne: bool,
+    /// True once the car has come down on the canyon floor: it is out of the
+    /// run, not standing on a deck.
+    pub crashed: bool,
 }
 
 impl Default for Car {
@@ -56,6 +59,7 @@ impl Default for Car {
             y: 0.0,
             fall_speed: 0.0,
             airborne: false,
+            crashed: false,
         }
     }
 }
@@ -98,6 +102,10 @@ impl Car {
     /// half on the deck loads it with half its weight.
     pub fn loads(&self, sc: &Scene) -> Vec<WheelLoad> {
         let mut out: Vec<WheelLoad> = Vec::new();
+        if self.crashed {
+            // On the canyon floor: it is not resting on the bridge.
+            return out;
+        }
         let mut add = |node: usize, share: f64| {
             if share <= 0.0 {
                 return;
@@ -154,6 +162,9 @@ impl Car {
         /// How far the deck may drop below the car in one step and still be
         /// followed. A sag is centimetres; a collapse is metres.
         const FOLLOW_GAP: f64 = 0.3;
+        if self.crashed {
+            return;
+        }
         let target = self.ground(sc, deck_y) + self.ride_height;
         if !self.airborne {
             if target < self.y - FOLLOW_GAP {
@@ -167,6 +178,17 @@ impl Car {
         }
         self.fall_speed += 9.81 * dt;
         self.y -= self.fall_speed * dt;
+        // The canyon floor stops it: a car that loses the deck lands in the
+        // gorge, it does not fall out of the world. It stays there, out of the
+        // run, until the next car comes along.
+        let floor = sc.canyon_floor + self.ride_height;
+        if self.y <= floor {
+            self.y = floor;
+            self.fall_speed = 0.0;
+            self.airborne = false;
+            self.crashed = true;
+            return;
+        }
         if self.y <= target {
             self.y = target;
             self.fall_speed = 0.0;
@@ -176,7 +198,7 @@ impl Car {
 
     /// True while the car is standing on the deck.
     pub fn on_deck(&self) -> bool {
-        !self.airborne
+        !self.airborne && !self.crashed
     }
 }
 

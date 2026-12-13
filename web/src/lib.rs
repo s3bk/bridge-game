@@ -20,14 +20,22 @@ pub struct Game {
     solver: Solver,
     scene: Scene,
     car: Car,
-    /// Load on each deck node, in newtons, downwards.
+    /// Load on each deck node, in newtons, downwards. This is what is applied
+    /// now; `load_target` is what the slider asks for, and the difference is
+    /// ramped in over a fraction of a second.
     load: f64,
+    /// The load the slider asks for, in newtons.
+    load_target: f64,
     /// Whether the car is driving.
     car_on: bool,
     /// Stop the simulation when the first joint fails.
     pause_on_break: bool,
     /// Set when a step broke a joint and the run stopped for it.
     paused_by_break: bool,
+    /// True once anything has failed (a joint or a member). The run stops at
+    /// the first failure only: a collapse is a cascade, and stopping at every
+    /// tear would stop it a step at a time.
+    failed_once: bool,
     steps: usize,
     worst_gain: f64,
     projected: f64,
@@ -59,9 +67,11 @@ impl Game {
             scene: sc,
             car: Car::default(),
             load: 0.0,
+            load_target: 0.0,
             car_on: true,
             pause_on_break: true,
             paused_by_break: false,
+            failed_once: false,
             steps: 0,
             worst_gain: f64::NEG_INFINITY,
             projected: 0.0,
@@ -73,13 +83,29 @@ impl Game {
     }
 
     /// Load per deck node, in kilonewtons.
+    ///
+    /// The load is ramped in over a fraction of a second rather than applied
+    /// in one step. A load that appears at once is an impact: at 400 kN per
+    /// node the deck accelerates at 292 m/s^2, so it is already moving at
+    /// 33 m/s before a single member has given way, and the collapse that
+    /// follows is a collision, not a failure. Traffic arrives, it does not
+    /// land from orbit.
     pub fn set_load_kn(&mut self, kn: f64) {
-        self.load = kn.max(0.0) * 1e3;
-        self.apply_load();
+        self.load_target = kn.max(0.0) * 1e3;
     }
 
     pub fn load_kn(&self) -> f64 {
-        self.load / 1e3
+        self.load_target / 1e3
+    }
+
+    /// Move the applied load towards what the slider asks for, over about a
+    /// tenth of a second.
+    fn ramp_load(&mut self, dt: f64) {
+        let k = (dt / 0.1).clamp(0.0, 1.0);
+        self.load += (self.load_target - self.load) * k;
+        if (self.load_target - self.load).abs() < 1.0 {
+            self.load = self.load_target;
+        }
     }
 
     /// Put the car on the road, or take it off.
@@ -148,6 +174,11 @@ impl Game {
         self.paused_by_break = false;
     }
 
+    /// How many members have torn so far.
+    pub fn torn_count(&self) -> usize {
+        self.model.edges.iter().filter(|e| e.torn).count()
+    }
+
     /// Advance the simulation by `n` steps of the solver's own dt.
     ///
     /// Returns the number of steps actually taken: fewer than `n` when a joint
@@ -160,6 +191,7 @@ impl Game {
         let mut taken = 0;
         for _ in 0..n {
             let before = self.model.broken.len();
+            let torn_before = self.model.edges.iter().filter(|e| e.torn).count();
             let r = self.solver.step(&mut self.model);
             self.steps += 1;
             taken += 1;
@@ -180,8 +212,12 @@ impl Game {
                 let deck_y = self.deck_heights();
                 self.car.settle(&self.scene, &deck_y, dt);
             }
+            self.ramp_load(dt);
             self.apply_load();
-            if self.model.broken.len() > before && self.pause_on_break {
+            let torn_now = self.model.edges.iter().filter(|e| e.torn).count();
+            let failed = self.model.broken.len() > before || torn_now > torn_before;
+            if failed && self.pause_on_break && !self.failed_once {
+                self.failed_once = true;
                 self.paused_by_break = true;
                 break;
             }
@@ -232,6 +268,10 @@ impl Game {
     pub fn forces(&self) -> Vec<f32> {
         let mut out = Vec::with_capacity(self.model.edges.len());
         for e in &self.model.edges {
+            if e.torn {
+                out.push(0.0);
+                continue;
+            }
             let pa = self.model.nodes[e.a].pos;
             let pb = self.model.nodes[e.b].pos;
             let l = (pb - pa).norm();
@@ -248,6 +288,9 @@ impl Game {
             .edges
             .iter()
             .map(|e| {
+                if e.torn {
+                    return 0;
+                }
                 let pa = self.model.nodes[e.a].pos;
                 let pb = self.model.nodes[e.b].pos;
                 let l = (pb - pa).norm();
@@ -256,6 +299,11 @@ impl Game {
                 (f > e.caps.tension || f < -e.caps.compression) as u8
             })
             .collect()
+    }
+
+    /// 1 for a member that has torn, so the page can leave it out.
+    pub fn torn_flags(&self) -> Vec<u8> {
+        self.model.edges.iter().map(|e| e.torn as u8).collect()
     }
 
     /// 1 for a fixed node, 0 otherwise.
@@ -331,6 +379,16 @@ impl Game {
         worst
     }
 
+    /// The canyon floor, in metres below the deck.
+    pub fn canyon_floor(&self) -> f64 {
+        self.scene.canyon_floor
+    }
+
+    /// The unloaded height of the deck surface, for the page's colour ramp.
+    pub fn deck_height(&self) -> f64 {
+        self.scene.deck_y + self.scene.deck_top
+    }
+
     /// Height of each deck station, averaged over the two deck lines.
     pub fn deck_heights(&self) -> Vec<f64> {
         self.scene
@@ -395,12 +453,77 @@ impl Game {
         out
     }
 
-    /// The car, as a box: centre x y z, then half extents x y z, then a flag
-    /// for whether it is in the air.
+    /// The canyon the bridge crosses, as triangles: x y z per vertex.
+    ///
+    /// Two plateau tops at road level either side of the gorge, the gorge
+    /// walls down to the floor, and the floor itself. The channel runs along z
+    /// and is open at both ends, so it reads as a canyon the bridge crosses
+    /// rather than as a hole in a table. The page colours it by height: grass
+    /// on the plateaus, rock in the gorge.
+    pub fn canyon_surface(&self) -> Vec<f32> {
+        let top = self.scene.deck_top;
+        let floor = self.scene.canyon_floor;
+        let (x0, x1) = self.scene.gorge;
+        let half = 16.0;
+        let reach = 10.0;
+        let mut out = Vec::new();
+        let mut quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| {
+            for tri in [[a, b, c], [a, c, d]] {
+                for v in tri {
+                    out.push(v[0] as f32);
+                    out.push(v[1] as f32);
+                    out.push(v[2] as f32);
+                }
+            }
+        };
+        // Plateau tops, either side of the gorge.
+        quad(
+            [x0 - reach, top, -half],
+            [x0, top, -half],
+            [x0, top, half],
+            [x0 - reach, top, half],
+        );
+        quad(
+            [x1, top, -half],
+            [x1 + reach, top, -half],
+            [x1 + reach, top, half],
+            [x1, top, half],
+        );
+        // The gorge walls, and the floor between them.
+        quad(
+            [x0, floor, -half],
+            [x0, top, -half],
+            [x0, top, half],
+            [x0, floor, half],
+        );
+        quad(
+            [x1, floor, -half],
+            [x1, top, -half],
+            [x1, top, half],
+            [x1, floor, half],
+        );
+        quad(
+            [x0, floor, -half],
+            [x1, floor, -half],
+            [x1, floor, half],
+            [x0, floor, half],
+        );
+        out
+    }
+
+    /// The car, as a box: centre x y z, then half extents x y z, then its
+    /// state: 0 on the deck, 1 in the air, 2 down in the gorge.
     pub fn car_box(&self) -> Vec<f32> {
         if !self.car_on || self.car.gone(self.scene.span) {
             return Vec::new();
         }
+        let state = if self.car.crashed {
+            2.0
+        } else if self.car.airborne {
+            1.0
+        } else {
+            0.0
+        };
         vec![
             self.car.x as f32,
             (self.car.y + 0.5 * self.car.height) as f32,
@@ -408,13 +531,13 @@ impl Game {
             (0.5 * self.car.wheelbase) as f32,
             (0.5 * self.car.height) as f32,
             self.car.half_width as f32,
-            self.car.airborne as u8 as f32,
+            state,
         ]
     }
 
     /// Start over with the same scene and the same load.
     pub fn reset(&mut self) {
-        let load = self.load / 1e3;
+        let load = self.load_target / 1e3;
         let speed = self.car.speed;
         let mass = self.car.mass;
         let car_on = self.car_on;
@@ -431,13 +554,17 @@ impl Game {
 impl Game {
     /// Put the deck load and the car's weight on the model.
     ///
-    /// The load is a force, not a mass. Adding its mass as well looks more
-    /// physical and is worse: a 400 kN deck node would weigh 41 t against a
-    /// truss node's 20 kg, and a mass ratio of two thousand to one turns any
-    /// collapse into a slingshot, because the heavy node hands its momentum to
-    /// a light one. The force is bounded instead by `load_floor`, which is the
-    /// honest statement: a load on a deck that has fallen away is a load on
-    /// nothing.
+    /// The load is added as *mass*, not as a force. A 400 kN deck load is a
+    /// 40 t weight, and a weight has mass: adding it as a bare force makes the
+    /// deck accelerate at 285 m/s^2, because a 40 t load is being carried by a
+    /// 1.4 t node, and the collapse that follows is a slingshot rather than a
+    /// failure. With the mass added, gravity does the work: the deck sags
+    /// under the load at the rate a loaded deck sags, the members carry it,
+    /// and when they give way the load falls at g like everything else.
+    ///
+    /// The mass ratio stays sane this way. A 40 t load on a 5 t slab node is
+    /// 8:1; the same load as a force on a 20 kg truss node was 2000:1, which
+    /// is what flung the pieces.
     fn apply_load(&mut self) {
         let slab = 12.0 * 2.4 * 0.25 * 2400.0;
         let slab_share = slab / self.scene.deck_nodes.len() as f64;
@@ -445,14 +572,13 @@ impl Game {
             *n = Vector3::zeros();
         }
         self.model.extra_mass.fill(0.0);
+        let load_mass = self.load / 9.81;
         for &n in &self.scene.deck_nodes {
-            self.model.external[n] = Vector3::new(0.0, -self.load, 0.0);
-            self.model.extra_mass[n] = slab_share;
+            self.model.extra_mass[n] = slab_share + load_mass;
         }
         if self.car_on && !self.car.gone(self.scene.span) {
-            let w = self.car.weight();
             for l in self.car.loads(&self.scene) {
-                self.model.external[l.node].y -= w * l.share;
+                self.model.extra_mass[l.node] += self.car.mass * l.share;
             }
         }
     }
@@ -519,7 +645,7 @@ mod tests {
         g.set_load_kn(40000.0);
         assert!(g.pause_on_break());
         let mut steps = 0;
-        for _ in 0..400 {
+        for _ in 0..2000 {
             steps += g.step(5);
             if g.paused_by_break() {
                 break;
@@ -527,7 +653,15 @@ mod tests {
         }
         assert!(steps > 0, "the run must have taken steps");
         assert!(g.paused_by_break(), "the run must stop for the break");
-        assert_eq!(g.broken_count(), 1, "it must stop at the first one");
+        // The run stops at the first failure of either kind: a joint folding
+        // below the minimum angle, or a member tearing. At this load it is a
+        // tear, so what matters is that it stopped at one, not at a dozen.
+        let torn = g.torn_flags().iter().filter(|&&t| t > 0).count();
+        assert_eq!(
+            g.broken_count() + torn,
+            1,
+            "it must stop at the first failure"
+        );
         // And it stays stopped until it is told to carry on.
         assert_eq!(g.step(5), 0);
         g.resume();
@@ -542,7 +676,7 @@ mod tests {
         for _ in 0..400 {
             g.step(5);
             let loaded: Vec<usize> = (0..g.node_count())
-                .filter(|&i| g.model.external[i].y < -1.0)
+                .filter(|&i| g.model.extra_mass[i] > 1000.0)
                 .collect();
             seen.extend(loaded);
         }
@@ -558,10 +692,15 @@ mod tests {
         // deck.
         g.car.x = 6.0;
         g.set_car_mass_t(10.0);
-        let light: f64 = g.model.external.iter().map(|f| -f.y).sum();
+        g.apply_load();
+        let light: f64 = g.model.extra_mass.iter().sum();
         g.set_car_mass_t(40.0);
-        let heavy: f64 = g.model.external.iter().map(|f| -f.y).sum();
-        assert!(heavy > light * 3.5, "light {light}, heavy {heavy}");
+        g.apply_load();
+        let heavy: f64 = g.model.extra_mass.iter().sum();
+        assert!(
+            heavy - light > 29_000.0,
+            "light {light}, heavy {heavy}: 30 t more must be on the model"
+        );
         assert!((g.car_mass_t() - 40.0).abs() < 1e-12);
         // And the mass survives a reset, like the speed does.
         g.reset();

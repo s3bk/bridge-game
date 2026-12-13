@@ -11,7 +11,6 @@
 use bridge_core::model::Model;
 use bridge_core::scene;
 use bridge_core::solver::Solver;
-use nalgebra::Vector3;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -29,8 +28,12 @@ fn main() {
     for &n in &sc.deck_nodes {
         m.extra_mass[n] = slab / sc.deck_nodes.len() as f64;
     }
+    // The load is mass, as the page applies it: a 400 kN deck load is a 40 t
+    // weight, and a weight has mass. A bare force on a 1.4 t node accelerates
+    // the deck at 285 m/s^2 and the collapse is a slingshot.
+    let load_mass = load_kn * 1e3 / 9.81;
     for &n in &sc.deck_nodes {
-        m.external[n] = Vector3::new(0.0, -load_kn * 1e3, 0.0);
+        m.extra_mass[n] += load_mass;
     }
     let mut s = Solver::new(1e-3, -0.05);
     s.rayleigh_stiffness = 1e-4;

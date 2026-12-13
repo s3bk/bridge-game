@@ -9,7 +9,6 @@
 use bridge_core::model::Model;
 use bridge_core::scene;
 use bridge_core::solver::Solver;
-use nalgebra::Vector3;
 
 fn main() {
     let sc = scene::demo_bridge();
@@ -23,12 +22,13 @@ fn main() {
         let mut m = Model::from_graph(&sc.graph, 1e7);
         m.load_floor = -0.5;
         m.load_taper = 0.5;
+        // The load is mass, as the page applies it: a 400 kN deck load is a
+        // 40 t weight, and a weight has mass. A bare force on a 1.4 t node
+        // accelerates the deck at 285 m/s^2 and the collapse is a slingshot.
         let slab = 12.0 * 2.4 * 0.25 * 2400.0;
+        let load_mass = kn * 1e3 / 9.81;
         for &n in &sc.deck_nodes {
-            m.extra_mass[n] = slab / sc.deck_nodes.len() as f64;
-        }
-        for &n in &sc.deck_nodes {
-            m.external[n] = Vector3::new(0.0, -kn * 1e3, 0.0);
+            m.extra_mass[n] = slab / sc.deck_nodes.len() as f64 + load_mass;
         }
         let rest: Vec<f64> = m.nodes.iter().map(|n| n.pos.y).collect();
         let mut s = Solver::new(1e-3, -0.05);
@@ -37,7 +37,7 @@ fn main() {
         for _ in 0..3000 {
             s.step(&mut m);
             steps += 1;
-            if !m.broken.is_empty() {
+            if !m.broken.is_empty() || m.edges.iter().any(|e| e.torn) {
                 break;
             }
         }
@@ -57,7 +57,7 @@ fn main() {
             kn,
             sag,
             low,
-            m.broken.len(),
+            m.broken.len() + m.edges.iter().filter(|e| e.torn).count(),
             steps
         );
     }

@@ -24,6 +24,16 @@ pub struct Section {
     /// Second moment of area about the weak axis, in m^4. Zero means the
     /// member cannot buckle, only yield.
     pub inertia: f64,
+    /// Strain at which the member tears, as a fraction. Real S355 reaches its
+    /// yield strain at 0.17% and fractures at 20-22% over its gauge length
+    /// (EN 10025-2, A5 >= 22% for t <= 16 mm), but a truss member does not get
+    /// to use that: the connection at its end is what fails first, and a
+    /// welded or bolted gusset has a few millimetres of deformation capacity,
+    /// not tens of centimetres. 2% is 4 cm on a 2 m member, which is what a
+    /// torn connection looks like, and it is what stops a member from being
+    /// dragged metres long while it still pulls at its full capacity.
+    /// Infinite means the member never tears.
+    pub fracture_strain: f64,
 }
 
 impl Section {
@@ -35,6 +45,7 @@ impl Section {
             density,
             fy: f64::INFINITY,
             inertia: 0.0,
+            fracture_strain: f64::INFINITY,
         }
     }
 
@@ -53,6 +64,7 @@ impl Section {
             density: 7850.0,
             fy: 355.0e6,
             inertia,
+            fracture_strain: 0.02,
         }
     }
 

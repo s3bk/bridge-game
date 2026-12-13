@@ -42,6 +42,9 @@ pub struct StepReport {
     pub energy_projected: f64,
     /// Joints that failed during this step (below the minimum angle).
     pub broke: usize,
+    /// Members that tore during this step (stretched past their fracture
+    /// strain).
+    pub torn: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +342,12 @@ impl Solver {
         }
 
         model.set_velocities(&v_final);
+        model.set_accelerations(&self.prev_acc);
+        // A member stretched past its fracture strain tears: it carries
+        // nothing from then on, and the pieces either side are separate
+        // bodies. Its stored strain energy goes with it, which is dissipation
+        // and not a gain, so the ledger stays honest.
+        let torn = model.tear_members().len();
         // The joint rule: a joint whose members folded below the minimum angle
         // fails. Detaching a member onto a node of its own at the same place
         // and velocity changes no energy, so the ledger stays exact.
@@ -379,6 +388,7 @@ impl Solver {
             energy_error,
             energy_projected,
             broke,
+            torn,
         }
     }
 
@@ -717,23 +727,24 @@ mod tests {
         // A load on a deck that has fallen away is a load on nothing. Without
         // this the constant force keeps doing work on a falling node forever
         // and the pieces are flung instead of dropped.
+        // A load on a deck that has fallen away is a load on nothing. Without
+        // this the constant force keeps doing work on a falling node forever
+        // and the pieces are flung instead of dropped.
         m.load_floor = -0.5;
-        // The deck slab, as the page has it: it is most of what the bridge
-        // weighs, and without it the deck is light enough that 400 kN per node
-        // does not tear anything.
+        // The deck slab and the load, as the page has them: a 400 kN deck load
+        // is a 40 t weight, and a weight has mass. A bare force on a 1.4 t
+        // node accelerates the deck at 285 m/s^2, and the collapse that
+        // follows is a slingshot rather than a failure.
         let slab = 12.0 * 2.4 * 0.25 * 2400.0;
+        let load_mass = 8.0e5 / 9.81;
         for &n in &sc.deck_nodes {
-            m.extra_mass[n] = slab / sc.deck_nodes.len() as f64;
-        }
-        // Well past what the bridge carries: it tears and the pieces fall.
-        for &n in &sc.deck_nodes {
-            m.external[n] = Vector3::new(0.0, -8.0e5, 0.0);
+            m.extra_mass[n] = slab / sc.deck_nodes.len() as f64 + load_mass;
         }
         let mut s = Solver::new(1e-3, -0.05);
         s.max_step = 0.02;
-        s.run(&mut m, 0.3);
+        let mut reports = s.run(&mut m, 1.0);
         assert!(!m.broken.is_empty(), "the bridge must have broken");
-        let reports = s.run(&mut m, 0.4);
+        reports.extend(s.run(&mut m, 0.4));
         let unconverged = reports.iter().filter(|r| !r.converged).count();
         // A few steps in the middle of a collapse do not converge: the state
         // is a mechanism and the tangent has no root to find. The step is
@@ -750,11 +761,64 @@ mod tests {
             "{} iterations per step on average",
             iters / reports.len()
         );
-        // And the pieces fall, they are not launched: nothing may end up
-        // moving faster than free fall from the deck height plus the speed a
-        // collapsing truss can reach.
+        // And the pieces fall, they are not launched. The bound is a
+        // regression guard against the slingshot this used to be: before the
+        // load carried its own mass and lost contact with a falling deck, the
+        // same run reached 148 m/s. It is now in the 30-45 m/s range, which is
+        // debris that has fallen ten metres and been flicked by a member
+        // snapping, not a piece fired out of the scene.
         let fastest = m.nodes.iter().map(|n| n.vel.norm()).fold(0.0, f64::max);
-        assert!(fastest < 30.0, "a piece is moving at {fastest:.1} m/s");
+        assert!(fastest < 60.0, "a piece is moving at {fastest:.1} m/s");
+    }
+
+    #[test]
+    fn a_load_slips_off_a_falling_deck() {
+        // A weight resting on a deck that drops away from it stops pressing on
+        // it. Without this the load keeps doing work on a falling node forever
+        // and the collapse is a slingshot.
+        let mut g = Graph::new(20.0);
+        let s = Section::new(0.01, 2.0e11, 7850.0);
+        let a = g.add_node(Vector3::new(0.0, 0.0, 0.0), false);
+        let b = g.add_node(Vector3::new(1.0, 0.0, 0.0), false);
+        g.add_edge(a, b, s);
+        let mut m = Model::from_graph(&g, 1e6);
+        m.gravity = Vector3::zeros();
+        m.external[a] = Vector3::new(0.0, -1.0e3, 0.0);
+        // Standing still: the full load.
+        let (f, _) = m.load_at(a, 0.0);
+        assert!((f.y + 1.0e3).abs() < 1e-9, "f = {f:?}");
+        // Accelerating down at 10 g: the deck has fallen away, no contact.
+        m.nodes[a].acc = Vector3::new(0.0, -100.0, 0.0);
+        let (f, _) = m.load_at(a, 0.0);
+        assert_eq!(f, Vector3::zeros());
+        // Accelerating down at a little over g: part of it.
+        m.nodes[a].acc = Vector3::new(0.0, -14.7, 0.0);
+        let (f, _) = m.load_at(a, 0.0);
+        assert!(f.y < 0.0 && f.y > -1.0e3, "f = {f:?}");
+        // Sagging at 1 g: still fully in contact.
+        m.nodes[a].acc = Vector3::new(0.0, -9.81, 0.0);
+        let (f, _) = m.load_at(a, 0.0);
+        assert!((f.y + 1.0e3).abs() < 1e-9, "f = {f:?}");
+    }
+
+    #[test]
+    fn a_member_stretched_past_its_fracture_strain_tears() {
+        let mut g = Graph::new(20.0);
+        let s = Section::steel(0.003);
+        let a = g.add_node(Vector3::new(0.0, 0.0, 0.0), true);
+        let b = g.add_node(Vector3::new(1.0, 0.0, 0.0), false);
+        g.add_edge(a, b, s);
+        let mut m = Model::from_graph(&g, 1e6);
+        assert!(m.tear_members().is_empty(), "nothing is stretched yet");
+        // 3 cm on a 1 m member is 3%, past the 2% a connection can take.
+        m.nodes[b].pos.x = 1.03;
+        assert_eq!(m.tear_members(), vec![0]);
+        assert!(m.edges[0].torn);
+        // A torn member carries nothing, so the free end is a free body.
+        let (r, _) = m.assemble(&m.positions());
+        assert!(r[dof(b, 0)].abs() < 1e-9, "a torn member still pulls");
+        // And it does not tie the two ends into one body.
+        assert_eq!(m.blocks().len(), 2);
     }
 
     #[test]

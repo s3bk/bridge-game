@@ -34,6 +34,12 @@ pub struct Scene {
     /// instead of through it.
     pub deck_top: f64,
     pub span: f64,
+    /// The gorge the bridge crosses, as (left, right) x in metres: open air
+    /// between the two abutments, plateau on either side.
+    pub gorge: (f64, f64),
+    /// The canyon floor, in metres below the deck. A car that loses the deck
+    /// falls to it and stops there instead of falling forever.
+    pub canyon_floor: f64,
 }
 
 /// 30 cm^2 of S355: 1.07 MN of axial capacity, 23.6 kg per metre.
@@ -125,6 +131,8 @@ pub fn demo_bridge() -> Scene {
         deck_y: 0.0,
         deck_top: 0.25,
         span,
+        gorge: (0.0, span),
+        canyon_floor: -14.0,
     }
 }
 

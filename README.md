@@ -105,32 +105,47 @@ dissipated instead of stored, which is what steel does. Two things follow:
 
 Two more things were needed for the same reason:
 
-- **A load on a fallen deck is a load on nothing.** `Model::load_floor` fades a
-  point load out below a height, over `load_taper` metres with a smoothstep, so
-  a truck does not follow the deck into the abyss. A constant force on a
-  falling node does work forever, and that alone launches the debris. The
-  taper's derivative goes into the tangent, or Newton overshoots the fade.
+- **A load is mass, not a force.** A 400 kN deck load is a 40 t weight, and a
+  weight has mass. As a bare force on a 1.4 t node it accelerated the deck at
+  285 m/s^2, so the deck was at 40 m/s before a member had given way, and the
+  collapse that followed was a collision rather than a failure. With the mass
+  added, gravity does the work and the load falls at g like everything else.
+  `Model::load_floor` still fades a point load out below a height, over
+  `load_taper` metres with a smoothstep, and `Model::load_slip` fades it out
+  when the node it rests on accelerates downwards faster than gravity, which
+  is when a resting weight loses contact. The taper's derivative goes into the
+  tangent, or Newton overshoots the fade.
 - **A torn member is stress-free.** `Model::detach` resets the member's rest
   length to the length it has at the moment it comes off the joint. It was
   holding strain energy that went into the fracture; keeping the old rest
   length made it snap back to a length it no longer had any reason to hold.
 
 Measured with `cargo run --release --example collapse -- <load_kn>`, which
-prints the fastest node per frame: at 400 kN per deck node the span sags 3.5 m
-and the fastest node over the whole run is 11.0 m/s, which is free fall. At
-600 kN, past what the bridge carries, the first joints fail at 0.16 s and the
-fastest node is 114 m/s, at the instant the span comes apart. Before these
-changes the same run reached 148 m/s and the pieces left the scene.
-
-The spike at failure is the stored strain energy of a bridge loaded past its
-capacity being released when the joints give, and it is what a member snapping
-back does. It is bounded now, because the member's force and its stored energy
-are both capped at its capacity; it used to be unbounded.
+prints the fastest node per frame: at 400 kN per deck node the span sags, a
+member tears at 0.7 s, and the fastest node over the whole run is 43 m/s, which
+is debris that has fallen twenty metres and been flicked by a member snapping.
+Before these changes the same run reached 148 m/s and the pieces left the
+scene.
 
 `cargo run --release --example capacity` sweeps the load and shows where the
-demo bridge gives way: it carries 400 kN per deck node with 80 cm of sag and
-fails at 800 kN, which is why the page's slider stops there. A 30 t lorry on
-the deck is 15 kN per node, a real fraction of that.
+demo bridge gives way: it carries 100 kN per deck node with 1.4 cm of sag and
+tears a member at 200 kN, which is why the page's slider stops at 400. A 30 t
+lorry on the deck is 15 kN per node, a real fraction of that.
+
+## Tearing
+
+A member that is stretched past its fracture strain tears and carries nothing
+from then on (`Model::tear_members`, `Section::fracture_strain`). The force cap
+alone let a member stretch without limit, so a span could hang on members drawn
+metres long; that is what "members stretched a lot without failing" was. The
+strain is 2%, which is 4 cm on a 2 m member: real S355 reaches its yield strain
+at 0.17% and fractures at 20-22% over its gauge length (EN 10025-2, A5 >= 22%
+for t <= 16 mm), but a truss member does not get to use that, because the
+connection at its end fails first and a welded or bolted gusset has millimetres
+of deformation capacity, not tens of centimetres. Compression does not tear: a
+member in compression buckles, and a buckled member is still there, just
+useless. A torn member is left out of the drawing and does not tie its two ends
+into one body.
 
 ## The car
 
@@ -147,11 +162,13 @@ driver, not to the vehicle: it survives a reset and the next car inherits it.
 
 ## Stopping at the first failure
 
-`Game::set_pause_on_break` (on by default) stops the run the moment a joint
-fails, so the failure can be looked at instead of scrolling past:
-`Game::step` returns how many steps it actually took, `Game::paused_by_break`
-says why it stopped, and `Game::resume` carries on. The page shows it as
-"resume" on the play button and logs the joint that failed.
+`Game::set_pause_on_break` (on by default) stops the run at the first failure
+of either kind, a joint folding below the minimum angle or a member tearing, so
+the failure can be looked at instead of scrolling past: `Game::step` returns
+how many steps it actually took, `Game::paused_by_break` says why it stopped,
+and `Game::resume` carries on. It stops once, not at every tear: a collapse is
+a cascade, and stopping at each one would stop it a step at a time. The page
+shows it as "resume" on the play button and logs the joint that failed.
 
 ## Run it
 
@@ -181,18 +198,19 @@ python3 -m http.server 8099 --directory web
 
 `index.html` draws it with WebGL2 directly: members coloured by axial force
 (blue tension, red compression, orange at capacity), a shaded deck slab and the
-car, supports amber, free joints pale, failed joints orange, a ground grid,
-orbit and zoom on the mouse. The HUD shows sim time, steps, node and member
-counts, the largest sag, the broken-joint count, the worst one-step energy gain
-and the minimum angle; the sliders set the load per deck node, the car's weight
-and its speed, and the log lists the joints that failed. `web/pkg` is build
-output and is not in the repo, so run `build.sh` first.
+car, supports amber, free joints pale, failed joints orange, a canyon with
+plateaus either side of the gorge and rock walls down to the floor, orbit and
+zoom on the mouse. The HUD shows sim time, steps, node and member counts, the
+largest sag, the joint and tear counts, the worst one-step energy gain and the
+minimum angle; the sliders set the load per deck node, the car's weight and its
+speed, and the log lists the joints that failed. `web/pkg` is build output and
+is not in the repo, so run `build.sh` first.
 
 Checked in Chrome: the demo bridge settles to 0.006 m of sag under its own
-weight plus the 30 t lorry with no joint broken and no energy gained; at 600 kN
-per deck node with a 60 t lorry the first joint fails at 29.8 deg, the run
-stops there, and carrying on shows the span sag and drop, with the energy
-ledger still showing no gain.
+weight plus the 30 t lorry with no joint broken and no energy gained; at 400 kN
+per deck node a member tears at 0.7 s, the run stops there, and carrying on
+shows the span sag into the gorge and the lorry end up on the canyon floor,
+with the energy ledger still showing no gain.
 
 ### Why a falling bridge used to crawl
 
@@ -244,10 +262,15 @@ the ledger stays at zero gain.
 - The angle spring (the alternative to breaking) is a penalty, not a Lagrange
   multiplier. It is stiff (1e7 N/rad by default) and it can be violated by a
   small amount under load. A proper constraint solver would make it exact.
-- No contacts, no friction, no member fracture yet. A broken joint is a joint
-  that came apart, not a member that tore, and the debris falls through the
-  ground rather than landing on it.
+- No contacts and no friction. Debris falls through the canyon floor rather
+  than landing on it, and the lorry stops on the floor only because `Car` has
+  its own ground test. A real impulse solver for debris against the ground and
+  against itself is the next thing the physics needs.
 - No rotational DOFs: ball joints only, as asked. Bending stiffness needs a
   frame element with nodal rotations, which is the next element to add.
 - The mass matrix is lumped. Consistent mass would be more accurate at the same
   cost per step and is a small change.
+- The fracture strain is a single number for every member, and it is the
+  connection's capacity rather than the steel's: 2%, where the material would
+  take 20% over a gauge length. A real connection model would depend on the
+  joint detail, which the game does not have yet.

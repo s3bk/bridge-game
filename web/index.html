@@ -40,12 +40,12 @@
   <div class="row"><span>steps</span><span id="s-steps">0</span></div>
   <div class="row"><span>nodes / members</span><span id="s-size">-</span></div>
   <div class="row"><span>max deflection</span><span id="s-deflect">-</span></div>
-  <div class="row"><span>joints broken</span><span id="s-broken">0</span></div>
+  <div class="row"><span>joints / torn</span><span id="s-broken">0</span></div>
   <div class="row"><span>energy gain</span><span id="s-energy">-</span></div>
   <div class="row"><span>min angle</span><span id="s-angle">30&deg;</span></div>
 
   <div class="sep"></div>
-  <input id="load" type="range" min="0" max="800" step="1" value="0">
+  <input id="load" type="range" min="0" max="400" step="1" value="0">
   <div class="row"><span>deck load</span><span id="s-load">0 kN / node</span></div>
 
   <div class="sep"></div>
@@ -84,16 +84,6 @@ window.addEventListener('error', (e) => fail(e.error || e.message));
 // ---------------------------------------------------------------- gl setup
 const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
 if (!gl) { fail('WebGL2 is not available in this browser.'); throw new Error('no webgl2'); }
-
-const lineVS = `#version 300 es
-in vec3 a_pos; in vec3 a_col;
-uniform mat4 u_vp;
-out vec3 v_col;
-void main() { v_col = a_col; gl_Position = u_vp * vec4(a_pos, 1.0); }`;
-const lineFS = `#version 300 es
-precision highp float;
-in vec3 v_col; out vec4 o;
-void main() { o = vec4(v_col, 1.0); }`;
 
 // Members are drawn as screen-space quads, not GL_LINES: WebGL2 caps line
 // width at 1 px on most drivers, and 1 px members vanish under the grid.
@@ -168,15 +158,9 @@ function program(vs, fs) {
   return p;
 }
 
-const lineProg = program(lineVS, lineFS);
 const thickProg = program(thickVS, thickFS);
 const solidProg = program(solidVS, solidFS);
 const pointProg = program(pointVS, pointFS);
-const lineLoc = {
-  pos: gl.getAttribLocation(lineProg, 'a_pos'),
-  col: gl.getAttribLocation(lineProg, 'a_col'),
-  vp: gl.getUniformLocation(lineProg, 'u_vp'),
-};
 const thickLoc = {
   pos: gl.getAttribLocation(thickProg, 'a_pos'),
   other: gl.getAttribLocation(thickProg, 'a_other'),
@@ -201,7 +185,6 @@ const pointLoc = {
 
 const lineBuf = gl.createBuffer();
 const pointBuf = gl.createBuffer();
-const gridBuf = gl.createBuffer();
 const solidBuf = gl.createBuffer();
 
 // ---------------------------------------------------------------- math
@@ -241,7 +224,7 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 
 // ---------------------------------------------------------------- camera
-const cam = { yaw: -0.72, pitch: 0.22, dist: 15, target: [6, -0.7, 0] };
+const cam = { yaw: 0.18, pitch: 0.30, dist: 25, target: [6, -3.2, 0] };
 let dragging = false, lastX = 0, lastY = 0;
 canvas.addEventListener('pointerdown', (e) => {
   dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId);
@@ -270,26 +253,6 @@ function viewProj() {
   const proj = perspective(0.9, canvas.width / canvas.height, 0.05, 400);
   return mul(proj, lookAt(eye, cam.target, [0, 1, 0]));
 }
-
-// ---------------------------------------------------------------- ground grid
-function buildGrid() {
-  const v = [];
-  const n = 24, step = 1;
-  // The floor reference sits below the truss, not at deck level: the deck is
-  // the top chord now, and a grid through the bridge would read as a member.
-  const y = -2.4;
-  for (let i = -n; i <= n; i++) {
-    const t = i * step;
-    const major = i % 6 === 0;
-    // Dim on purpose: the grid is a floor reference, and members have to read
-    // against it.
-    const c = major ? [0.085, 0.105, 0.135] : [0.055, 0.068, 0.088];
-    v.push(-n * step, y, t, ...c, n * step, y, t, ...c);
-    v.push(t, y, -n * step, ...c, t, y, n * step, ...c);
-  }
-  return new Float32Array(v);
-}
-const gridData = buildGrid();
 
 // ---------------------------------------------------------------- the game
 let game = null;
@@ -336,17 +299,6 @@ function draw() {
 
   const vp = viewProj();
 
-  // grid
-  gl.useProgram(lineProg);
-  gl.uniformMatrix4fv(lineLoc.vp, false, vp);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, gridData, gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(lineLoc.pos);
-  gl.vertexAttribPointer(lineLoc.pos, 3, gl.FLOAT, false, 24, 0);
-  gl.enableVertexAttribArray(lineLoc.col);
-  gl.vertexAttribPointer(lineLoc.col, 3, gl.FLOAT, false, 24, 12);
-  gl.drawArrays(gl.LINES, 0, gridData.length / 6);
-
   if (!game) return;
 
   const pos = game.positions();
@@ -356,9 +308,28 @@ function draw() {
   const fixed = game.fixed_flags();
   const maxAbs = forces.reduce((m, f) => Math.max(m, Math.abs(f)), 1);
 
-  // The deck slab, then the car: solid, so they read as a road and a vehicle
-  // rather than as more members.
+  // The canyon, the deck slab, then the car: solid, so they read as rock, a
+  // road and a vehicle rather than as more members.
   const solid = [];
+  const canyon = game.canyon_surface();
+  const floorY = game.canyon_floor();
+  const topY = game.deck_height();
+  for (let i = 0; i < canyon.length; i += 9) {
+    const a = [canyon[i], canyon[i + 1], canyon[i + 2]];
+    const b = [canyon[i + 3], canyon[i + 4], canyon[i + 5]];
+    const c = [canyon[i + 6], canyon[i + 7], canyon[i + 8]];
+    const n = norm(cross(sub(b, a), sub(c, a)));
+    // Grass on the plateau, bare rock down the walls and on the floor: the
+    // height is what tells them apart, and it is the only thing that does.
+    const h = (a[1] + b[1] + c[1]) / 3;
+    const t = Math.max(0, Math.min(1, (h - floorY) / Math.max(0.001, topY - floorY)));
+    const col = [
+      0.16 + 0.14 * t,
+      0.20 + 0.09 * t,
+      0.17 + 0.06 * t,
+    ];
+    for (const v of [a, b, c]) solid.push(v[0], v[1], v[2], n[0], n[1], n[2], ...col);
+  }
   const deck = game.deck_surface();
   for (let i = 0; i < deck.length; i += 9) {
     const a = [deck[i], deck[i + 1], deck[i + 2]];
@@ -370,8 +341,10 @@ function draw() {
   }
   const car = game.car_box();
   if (car.length >= 7) {
-    const airborne = car[6] > 0.5;
-    const col = airborne ? [0.85, 0.35, 0.25] : [0.72, 0.78, 0.86];
+    const state = car[6];
+    const col = state === 2 ? [0.45, 0.30, 0.26]
+      : state === 1 ? [0.85, 0.35, 0.25]
+      : [0.72, 0.78, 0.86];
     pushBox(solid, car[0], car[1], car[2], car[3], car[4], car[5], col);
   }
   if (solid.length) {
@@ -391,11 +364,15 @@ function draw() {
   }
 
   // members: two triangles per member, expanded to `width` pixels in the
-  // vertex shader, so they stay visible against the grid.
+  // vertex shader, so they stay visible against the grid. A torn member is
+  // not drawn at all: it is not there any more.
   const width = 4.0 * dpr;
+  const torn = game.torn_flags();
   const lv = new Float32Array((edges.length / 2) * 6 * 10);
   let o = 0;
+  let drawn = 0;
   for (let i = 0; i < edges.length / 2; i++) {
+    if (torn[i]) continue;
     const a = edges[2 * i], b = edges[2 * i + 1];
     const c = forceColor(forces[i], maxAbs, yielded[i] > 0);
     const pa = [pos[3 * a], pos[3 * a + 1], pos[3 * a + 2]];
@@ -411,6 +388,7 @@ function draw() {
       lv[o++] = c[0]; lv[o++] = c[1]; lv[o++] = c[2];
       lv[o++] = side;
     }
+    drawn++;
   }
   gl.useProgram(thickProg);
   gl.uniformMatrix4fv(thickLoc.vp, false, vp);
@@ -427,7 +405,7 @@ function draw() {
   gl.vertexAttribPointer(thickLoc.col, 3, gl.FLOAT, false, stride, 24);
   gl.enableVertexAttribArray(thickLoc.side);
   gl.vertexAttribPointer(thickLoc.side, 1, gl.FLOAT, false, stride, 36);
-  gl.drawArrays(gl.TRIANGLES, 0, (edges.length / 2) * 6);
+  gl.drawArrays(gl.TRIANGLES, 0, drawn * 6);
 
   // nodes: supports in amber, free joints in pale grey
   const n = pos.length / 3;
@@ -480,8 +458,8 @@ function updateHud() {
   el('s-deflect').textContent = sag < 1 ? sag.toFixed(4) + ' m' : sag.toExponential(1) + ' m';
   el('s-deflect').className = sag > 0.05 ? 'warn' : '';
   const broken = game.broken_count();
-  el('s-broken').textContent = broken;
-  el('s-broken').className = broken > 0 ? 'warn' : 'ok';
+  el('s-broken').textContent = broken + ' + ' + game.torn_count() + ' torn';
+  el('s-broken').className = broken + game.torn_count() > 0 ? 'warn' : 'ok';
   const gain = game.worst_gain();
   el('s-energy').textContent = Number.isFinite(gain) ? gain.toExponential(2) + ' J' : '-';
   el('s-energy').className = gain > 0 ? 'warn' : 'ok';
@@ -489,7 +467,8 @@ function updateHud() {
 
   const car = game.car_box();
   if (car.length < 7) el('s-car').textContent = 'off the road';
-  else if (car[6] > 0.5) el('s-car').textContent = 'falling';
+  else if (car[6] === 2) el('s-car').textContent = 'in the gorge';
+  else if (car[6] === 1) el('s-car').textContent = 'falling';
   else el('s-car').textContent = 'on the deck';
   el('s-car').className = car.length >= 7 && car[6] > 0.5 ? 'warn' : '';
 

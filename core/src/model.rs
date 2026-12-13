@@ -17,6 +17,9 @@ pub fn dof(n: usize, c: usize) -> usize {
 pub struct NodeState {
     pub pos: Vector3<f64>,
     pub vel: Vector3<f64>,
+    /// Acceleration from the last step, so a load can tell whether it is still
+    /// in contact with the node it rests on.
+    pub acc: Vector3<f64>,
     pub fixed: bool,
 }
 
@@ -52,6 +55,19 @@ pub struct Model {
     /// Height over which a load fades out below `load_floor`, so the force
     /// stays continuous and Newton does not chatter across a step.
     pub load_taper: f64,
+    /// Downward acceleration, in m/s^2, beyond gravity at which a load starts
+    /// to lose contact with the node it sits on, and 9.81 more at which it has
+    /// lost it entirely.
+    ///
+    /// A weight resting on a deck that is dropping away from it is no longer
+    /// resting on it. A load that keeps pushing while the structure falls is
+    /// not a load, it is a rocket: at 400 kN per node the deck accelerates at
+    /// 292 m/s^2, so it is at 40 m/s before a member has given way, and the
+    /// collapse that follows is a collision rather than a failure. Real
+    /// traffic can only push while it is in contact, and contact ends when the
+    /// deck accelerates downwards faster than gravity. `f64::INFINITY` means
+    /// the load never loses contact.
+    pub load_slip: f64,
     /// Extra mass per node, in kg, on top of what the members weigh. A deck
     /// slab is mass with no member to carry it, and it is most of what a road
     /// bridge weighs.
@@ -69,6 +85,11 @@ pub struct EdgeData {
     /// keeps carrying the capacity and no more, so a failure releases a
     /// bounded amount of energy instead of flinging the piece.
     pub caps: fem::Caps,
+    /// Strain at which the member tears, as a fraction. Infinite for a section
+    /// that never tears.
+    pub fracture_strain: f64,
+    /// The member has torn: it carries nothing and is drawn as gone.
+    pub torn: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +174,7 @@ impl Model {
             .map(|n| NodeState {
                 pos: n.pos,
                 vel: Vector3::zeros(),
+                acc: Vector3::zeros(),
                 fixed: n.fixed,
             })
             .collect();
@@ -171,6 +193,8 @@ impl Model {
                         tension: e.section.tension_capacity(),
                         compression: e.section.compression_capacity(l0),
                     },
+                    fracture_strain: e.section.fracture_strain,
+                    torn: false,
                 }
             })
             .collect();
@@ -189,6 +213,7 @@ impl Model {
             joint_break: true,
             load_floor: f64::NEG_INFINITY,
             load_taper: 0.5,
+            load_slip: 0.0,
             extra_mass,
         }
     }
@@ -204,7 +229,40 @@ impl Model {
     /// term is a nonlinearity the solve keeps overshooting.
     pub fn load_at(&self, i: usize, y: f64) -> (Vector3<f64>, Vector3<f64>) {
         let f = self.external[i];
-        if f == Vector3::zeros() || self.load_floor == f64::NEG_INFINITY {
+        if f == Vector3::zeros() {
+            return (f, Vector3::zeros());
+        }
+        // A weight resting on a deck that is dropping away from it is no
+        // longer resting on it. A load that keeps pushing while the structure
+        // falls is not a load, it is a rocket: at 400 kN per node the deck
+        // accelerates at 292 m/s^2, so it is at 40 m/s before a member has
+        // given way, and the collapse that follows is a collision.
+        //
+        // Contact is decided by acceleration, not by speed. A weight can
+        // follow a deck that sags at any speed; what it cannot do is follow a
+        // deck that accelerates downwards faster than gravity, because then
+        // the deck is falling away from it. So the load fades out between
+        // `load_slip` and `load_slip + 9.81` m/s^2 of downward acceleration,
+        // which is the range in which a resting weight loses contact.
+        let slip = if !self.load_slip.is_finite() {
+            1.0
+        } else {
+            let ay = self.nodes[i].acc.y;
+            let over = -ay - 9.81;
+            if over <= self.load_slip {
+                1.0
+            } else if over >= self.load_slip + 9.81 {
+                0.0
+            } else {
+                let t = 1.0 - (over - self.load_slip) / 9.81;
+                t * t * (3.0 - 2.0 * t)
+            }
+        };
+        if slip <= 0.0 {
+            return (Vector3::zeros(), Vector3::zeros());
+        }
+        let f = f * slip;
+        if self.load_floor == f64::NEG_INFINITY {
             return (f, Vector3::zeros());
         }
         if y >= self.load_floor {
@@ -283,6 +341,34 @@ impl Model {
         out
     }
 
+    /// Members stretched past their fracture strain tear and carry nothing
+    /// from then on.
+    ///
+    /// This is the other half of "a member that has given way": the force cap
+    /// bounds what a member pulls with, but on its own it lets a member stretch
+    /// without limit, so a span could hang on members drawn metres long. Real
+    /// steel tears: S355 has a yield strain of 0.17% and fractures at 20-22%
+    /// over its gauge length (EN 10025-2), and the uniform elongation before
+    /// necking is around 10%. A member past that is gone, and the pieces either
+    /// side of it are separate bodies.
+    ///
+    /// Compression does not tear: a member in compression buckles, and a
+    /// buckled member is still there, just useless.
+    pub fn tear_members(&mut self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, e) in self.edges.iter_mut().enumerate() {
+            if e.torn || !e.fracture_strain.is_finite() || e.l0 < 1e-9 {
+                continue;
+            }
+            let l = (self.nodes[e.b].pos - self.nodes[e.a].pos).norm();
+            if (l - e.l0) / e.l0 > e.fracture_strain {
+                e.torn = true;
+                out.push(i);
+            }
+        }
+        out
+    }
+
     /// Move one end of `edge` off `node` onto a fresh node at the same place.
     /// The new node is never fixed: a member that tore out of a support is
     /// free at that end.
@@ -301,6 +387,7 @@ impl Model {
         self.nodes.push(NodeState {
             pos,
             vel,
+            acc: Vector3::zeros(),
             fixed: false,
         });
         self.external.push(Vector3::zeros());
@@ -351,6 +438,14 @@ impl Model {
         }
     }
 
+    /// Record each node's acceleration, so a load can tell whether the node it
+    /// rests on is still holding it up.
+    pub fn set_accelerations(&mut self, a: &DVector<f64>) {
+        for i in 0..self.nodes.len() {
+            self.nodes[i].acc = Vector3::new(a[dof(i, 0)], a[dof(i, 1)], a[dof(i, 2)]);
+        }
+    }
+
     pub fn is_fixed(&self, n: usize) -> bool {
         self.nodes[n].fixed
     }
@@ -359,6 +454,8 @@ impl Model {
     pub fn mass(&self) -> DVector<f64> {
         let mut m = DVector::zeros(self.ndof());
         for e in &self.edges {
+            // A torn member still weighs: the steel is still there, hanging
+            // off its ends. Only its stiffness is gone.
             let half = 0.5 * e.mass_per_len * e.l0;
             for c in 0..3 {
                 m[dof(e.a, c)] += half;
@@ -387,6 +484,9 @@ impl Model {
         let mut k = DMatrix::zeros(n, n);
 
         for e in &self.edges {
+            if e.torn {
+                continue;
+            }
             let pa = Vector3::new(x[dof(e.a, 0)], x[dof(e.a, 1)], x[dof(e.a, 2)]);
             let pb = Vector3::new(x[dof(e.b, 0)], x[dof(e.b, 1)], x[dof(e.b, 2)]);
             let Some(ev) = fem::bar(&pa, &pb, e.l0, e.ea, e.caps) else {
@@ -577,6 +677,11 @@ impl Model {
             i
         }
         for e in &self.edges {
+            if e.torn {
+                // A torn member carries nothing, so it does not tie its two
+                // ends together: the pieces either side are separate bodies.
+                continue;
+            }
             let (ra, rb) = (find(&mut parent, e.a), find(&mut parent, e.b));
             if ra != rb {
                 parent[ra] = rb;
@@ -637,6 +742,9 @@ impl Model {
 
         for &ei in &block.edges {
             let e = &self.edges[ei];
+            if e.torn {
+                continue;
+            }
             let (la, lb) = (local(e.a), local(e.b));
             let pa = Vector3::new(x[dof(e.a, 0)], x[dof(e.a, 1)], x[dof(e.a, 2)]);
             let pb = Vector3::new(x[dof(e.b, 0)], x[dof(e.b, 1)], x[dof(e.b, 2)]);
